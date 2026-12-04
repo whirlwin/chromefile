@@ -1,5 +1,12 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { HostRequests, isHostReply, parseUserScriptMessage, UNSUPPORTED } from "../src/userScriptMessages";
+import {
+  HostRequests,
+  isHostReply,
+  parseExternalMessage,
+  parseUserScriptMessage,
+  SENDER_NOT_ALLOWED,
+  UNSUPPORTED,
+} from "../src/userScriptMessages";
 
 const url = "https://outlook.office.com/mail/inbox/id/abc";
 
@@ -54,6 +61,53 @@ describe("parseUserScriptMessage", () => {
     expect(body.startsWith("b".repeat(200_000))).toBe(true);
     expect(body.endsWith("\n[truncated]")).toBe(true);
     expect(body.length).toBe(200_000 + "\n[truncated]".length);
+  });
+});
+
+describe("parseExternalMessage", () => {
+  const clawd = "ifijanjjndpinimkbobdpkejgdepfddf";
+  const spawn = { type: "claude.spawn", prompt: "Reply", title: "t", origin: "https://teams.cloud.microsoft/v2/?x=1" };
+
+  it("accepts claude.spawn from an allowlisted extension with the page origin", () => {
+    expect(parseExternalMessage(spawn, clawd)).toEqual({
+      ok: true,
+      method: "claude.spawn",
+      params: { prompt: "Reply", email: null, origin: "https://teams.cloud.microsoft", title: "t" },
+    });
+  });
+
+  it("rejects an unknown or missing sender id", () => {
+    for (const id of ["abcdefghijklmnopabcdefghijklmnop", "", undefined]) {
+      expect(parseExternalMessage(spawn, id)).toEqual({ ok: false, error: SENDER_NOT_ALLOWED });
+    }
+    expect(parseExternalMessage(spawn, "other", ["other"])).toMatchObject({ ok: true });
+  });
+
+  it("accepts only claude.spawn", () => {
+    for (const message of [null, "claude.spawn", [], { ...spawn, type: "claude.draft", persona: "plain", tweet: { text: "x" } }, { type: "tabs.list" }]) {
+      expect(parseExternalMessage(message, clawd)).toEqual({ ok: false, error: UNSUPPORTED });
+    }
+  });
+
+  it("uses only an https origin, else unknown", () => {
+    const origin = (value: unknown) => {
+      const parsed = parseExternalMessage({ ...spawn, origin: value }, clawd);
+      return parsed.ok ? parsed.params.origin : parsed.error;
+    };
+    expect(origin("https://outlook.office.com/mail/")).toBe("https://outlook.office.com");
+    for (const value of ["http://example.com", "javascript:alert(1)", "chrome-extension://abc/x", "garbage", "", 5, null, undefined]) {
+      expect(origin(value)).toBe("unknown");
+    }
+  });
+
+  it("enforces the same field caps as a mod's spawn", () => {
+    const parse = (extra: object) => parseExternalMessage({ ...spawn, ...extra }, clawd);
+    expect(parse({ prompt: "  " })).toMatchObject({ ok: false });
+    expect(parse({ prompt: "x".repeat(10_001) })).toMatchObject({ ok: false, error: expect.stringMatching(/exceeds/) });
+    expect(parse({ email: { subject: "s".repeat(2_001) } })).toMatchObject({ ok: false });
+    expect(parse({ title: 5 })).toEqual({ ok: false, error: "title must be a string or null" });
+    const long = parse({ title: "t".repeat(300) });
+    expect(long.ok && long.method === "claude.spawn" ? long.params.title : "").toHaveLength(200);
   });
 });
 

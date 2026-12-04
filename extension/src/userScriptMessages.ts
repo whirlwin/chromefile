@@ -1,10 +1,12 @@
 // Messages from mods (user scripts in the USER_SCRIPT world) to the bridge,
 // and the extension-initiated requests they turn into. See
 // docs/architecture.md, "Extension-initiated requests".
+import { EXTERNAL_SPAWN_EXTENSIONS } from "./constants";
 import { errorMessage } from "./protocol";
 
 export const NOT_CONNECTED = "Chromefile is not connected";
 export const UNSUPPORTED = "unsupported message";
+export const SENDER_NOT_ALLOWED = "sender not allowed";
 export const HOST_REQUEST_TIMEOUT_MS = 15_000;
 // Generating a draft runs a whole Claude request; the host gives up after 90s.
 export const DRAFT_TIMEOUT_MS = 120_000;
@@ -50,7 +52,7 @@ export interface DraftParams {
 
 export type UserScriptReply = { ok: true; text?: string } | { ok: false; error: string };
 
-type Parsed =
+export type Parsed =
   | { ok: true; method: "claude.spawn"; params: SpawnParams }
   | { ok: true; method: "claude.draft"; params: DraftParams }
   | { ok: false; error: string };
@@ -64,6 +66,33 @@ export function parseUserScriptMessage(message: unknown, senderUrl: string | und
   if (message.type === "claude.spawn") return parseSpawn(message, senderUrl);
   if (message.type === "claude.draft") return parseDraft(message, senderUrl);
   return { ok: false, error: UNSUPPORTED };
+}
+
+/**
+ * A message from another extension (chrome.runtime.onMessageExternal). Only
+ * extensions in `allowed` may send, and only `claude.spawn`, through the same
+ * checks as a mod's. Such a sender's url is a chrome-extension:// URL, so it
+ * names the page it acted on in `origin`; only an https URL counts, reduced to
+ * its origin, and anything else is recorded as "unknown".
+ */
+export function parseExternalMessage(
+  message: unknown,
+  senderId: string | undefined,
+  allowed: readonly string[] = EXTERNAL_SPAWN_EXTENSIONS,
+): Parsed {
+  if (senderId === undefined || !allowed.includes(senderId)) return { ok: false, error: SENDER_NOT_ALLOWED };
+  if (!isObject(message) || message.type !== "claude.spawn") return { ok: false, error: UNSUPPORTED };
+  return parseSpawn(message, httpsOrigin(message.origin));
+}
+
+function httpsOrigin(value: unknown): string | undefined {
+  if (typeof value !== "string") return undefined;
+  try {
+    const url = new URL(value);
+    return url.protocol === "https:" ? url.origin : undefined;
+  } catch {
+    return undefined;
+  }
 }
 
 function parseSpawn(message: Record<string, unknown>, senderUrl: string | undefined): Parsed {

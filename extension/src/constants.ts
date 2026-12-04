@@ -11,6 +11,12 @@ export const STATUS_KEY = "status";
 export const LOG_KEY = "log";
 export const LOG_LIMIT = 50;
 
+// Other extensions allowed to send claude.spawn through
+// chrome.runtime.onMessageExternal, so a companion extension can reuse the
+// native host. See docs/architecture.md, "External extensions".
+// ifijanjjndpinimkbobdpkejgdepfddf: Clawd Buttons.
+export const EXTERNAL_SPAWN_EXTENSIONS: readonly string[] = ["ifijanjjndpinimkbobdpkejgdepfddf"];
+
 export function userScriptsHint(extensionId: string): string {
   return `Enable 'Allow User Scripts' on the extension's Details page (chrome://extensions/?id=${extensionId})`;
 }

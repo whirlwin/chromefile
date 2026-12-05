@@ -450,6 +450,35 @@ to 15 s for a spawn and 120 s for a draft; port loss or the kill switch fails
 waiting requests at once. A string `text` in the host's result is passed on to
 the mod. Each request is recorded in the popup's command log.
 
+### External extensions
+
+A companion extension can reuse the host to open a Claude Code session, so it
+needs no native host of its own. Browser 2 Agent, which puts Claude buttons on
+pages such as Teams, is one. Its service worker sends:
+
+```js
+const reply = await chrome.runtime.sendMessage("cbapdndkoijjfggigdfalnjgjopdebid", {
+  type: "claude.spawn",
+  prompt, email, title,                             // same fields and caps as a mod's
+  origin: "https://teams.cloud.microsoft",          // the page the user clicked on
+});
+// reply: { ok: true } or { ok: false, error: "..." }
+```
+
+The extension listens on `chrome.runtime.onMessageExternal` and accepts only
+senders whose `sender.id` is in `EXTERNAL_SPAWN_EXTENSIONS`
+(`extension/src/constants.ts`); any other sender gets `{ ok: false, error:
+"sender not allowed" }`. Only `claude.spawn` is accepted (`claude.draft` and
+anything else get `"unsupported message"`), and it goes through the same
+checks as a mod's. For such a sender `sender.url` is a `chrome-extension://`
+URL, so the sender names the page in `origin` instead: an `https:` URL is
+reduced to its origin, and anything else (http, `javascript:`, not a URL) is
+recorded as `"unknown"`. The request then goes to the host as above, with the
+same kill switch, timeout and command log. The manifest has no
+`externally_connectable`: without it, any extension can send a message but no
+web page can, and the allowlist does the filtering. Adding `matches` there would
+let web pages send too.
+
 ### `claude.spawn` on the host
 
 Only `claude.spawn` and `claude.draft` are accepted from the extension; any

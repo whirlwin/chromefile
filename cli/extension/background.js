@@ -5,6 +5,7 @@ var DUPLICATES_KEY = "duplicates";
 var STATUS_KEY = "status";
 var LOG_KEY = "log";
 var LOG_LIMIT = 50;
+var EXTERNAL_SPAWN_EXTENSIONS = ["ifijanjjndpinimkbobdpkejgdepfddf"];
 function userScriptsHint(extensionId) {
   return `Enable 'Allow User Scripts' on the extension's Details page (chrome://extensions/?id=${extensionId})`;
 }
@@ -661,12 +662,14 @@ var chromeCallMethods = {
 // src/userScriptMessages.ts
 var NOT_CONNECTED = "Chromefile is not connected";
 var UNSUPPORTED = "unsupported message";
+var SENDER_NOT_ALLOWED = "sender not allowed";
 var HOST_REQUEST_TIMEOUT_MS = 15e3;
 var DRAFT_TIMEOUT_MS = 12e4;
 var HOST_ID_PREFIX = "x-";
 var MAX_PROMPT = 1e4;
 var MAX_FIELD = 2e3;
 var MAX_BODY = 2e5;
+var MAX_TITLE = 200;
 var TRUNCATED = "\n[truncated]";
 var EMAIL_FIELDS = ["subject", "from", "to", "cc", "date", "body"];
 var MAX_TWEET_TEXT = 4e3;
@@ -679,8 +682,22 @@ function parseUserScriptMessage(message, senderUrl) {
   if (message.type === "claude.draft") return parseDraft(message, senderUrl);
   return { ok: false, error: UNSUPPORTED };
 }
+function parseExternalMessage(message, senderId, allowed = EXTERNAL_SPAWN_EXTENSIONS) {
+  if (senderId === void 0 || !allowed.includes(senderId)) return { ok: false, error: SENDER_NOT_ALLOWED };
+  if (!isObject2(message) || message.type !== "claude.spawn") return { ok: false, error: UNSUPPORTED };
+  return parseSpawn(message, httpsOrigin(message.origin));
+}
+function httpsOrigin(value) {
+  if (typeof value !== "string") return void 0;
+  try {
+    const url = new URL(value);
+    return url.protocol === "https:" ? url.origin : void 0;
+  } catch {
+    return void 0;
+  }
+}
 function parseSpawn(message, senderUrl) {
-  const { prompt, email } = message;
+  const { prompt, email, title } = message;
   if (typeof prompt !== "string" || prompt.trim() === "") return { ok: false, error: "prompt must be a non-empty string" };
   if (prompt.length > MAX_PROMPT) return { ok: false, error: `prompt exceeds ${MAX_PROMPT} characters` };
   let parsedEmail = null;
@@ -700,7 +717,10 @@ function parseSpawn(message, senderUrl) {
       parsedEmail[key] = value;
     }
   }
-  return { ok: true, method: "claude.spawn", params: { prompt, email: parsedEmail, origin: originOf(senderUrl) } };
+  if (title !== void 0 && title !== null && typeof title !== "string") return { ok: false, error: "title must be a string or null" };
+  const params = { prompt, email: parsedEmail, origin: originOf(senderUrl) };
+  if (typeof title === "string" && title.trim() !== "") params.title = title.slice(0, MAX_TITLE);
+  return { ok: true, method: "claude.spawn", params };
 }
 function parseDraft(message, senderUrl) {
   const { persona, tweet } = message;
@@ -1135,8 +1155,7 @@ function recordCommand(method, ok) {
   }).catch((error) => console.warn("command log write failed", error));
   return logQueue;
 }
-async function handleUserScriptMessage(message, senderUrl) {
-  const parsed = parseUserScriptMessage(message, senderUrl);
+async function forwardToHost(parsed) {
   if (!parsed.ok) return parsed;
   const p = port;
   if (!p || !await isEnabled()) return { ok: false, error: NOT_CONNECTED };
@@ -1164,7 +1183,14 @@ initDebugger();
 initShortcuts();
 initDuplicates();
 chrome.runtime.onUserScriptMessage?.addListener((message, sender, sendResponse) => {
-  handleUserScriptMessage(message, sender.url).then(
+  forwardToHost(parseUserScriptMessage(message, sender.url)).then(
+    sendResponse,
+    (error) => sendResponse({ ok: false, error: String(error) })
+  );
+  return true;
+});
+chrome.runtime.onMessageExternal.addListener((message, sender, sendResponse) => {
+  forwardToHost(parseExternalMessage(message, sender.id)).then(
     sendResponse,
     (error) => sendResponse({ ok: false, error: String(error) })
   );

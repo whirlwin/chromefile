@@ -23,9 +23,10 @@ import {
   HostRequests,
   isHostReply,
   NOT_CONNECTED,
+  parseExternalMessage,
   parseUserScriptMessage,
 } from "./userScriptMessages";
-import type { UserScriptReply } from "./userScriptMessages";
+import type { Parsed, UserScriptReply } from "./userScriptMessages";
 
 const RETRY_ALARM = "reconnect";
 const RETRY_MIN_MS = 1_000;
@@ -186,8 +187,9 @@ function recordCommand(method: string, ok: boolean): Promise<void> {
 // A mod asked for something (claude.spawn or claude.draft). Mods are scripts
 // this extension registered, but the pages they run on are untrusted, so the
 // message is validated and the host composes the final prompt.
-async function handleUserScriptMessage(message: unknown, senderUrl: string | undefined): Promise<UserScriptReply> {
-  const parsed = parseUserScriptMessage(message, senderUrl);
+// An allowlisted extension (see EXTERNAL_SPAWN_EXTENSIONS) gets the same path,
+// limited to claude.spawn.
+async function forwardToHost(parsed: Parsed): Promise<UserScriptReply> {
   if (!parsed.ok) return parsed;
   const p = port;
   if (!p || !(await isEnabled())) return { ok: false, error: NOT_CONNECTED };
@@ -223,7 +225,16 @@ initDuplicates();
 // Absent on Chrome without user script messaging; registered on its own so a
 // failure here cannot cost the listeners below.
 chrome.runtime.onUserScriptMessage?.addListener((message, sender, sendResponse) => {
-  handleUserScriptMessage(message, sender.url).then(sendResponse, (error: unknown) =>
+  forwardToHost(parseUserScriptMessage(message, sender.url)).then(sendResponse, (error: unknown) =>
+    sendResponse({ ok: false, error: String(error) }),
+  );
+  return true; // sendResponse is called asynchronously
+});
+// Without externally_connectable in the manifest, any extension (and no web
+// page) can message this one, so the sender id is checked against the
+// allowlist in parseExternalMessage.
+chrome.runtime.onMessageExternal.addListener((message, sender, sendResponse) => {
+  forwardToHost(parseExternalMessage(message, sender.id)).then(sendResponse, (error: unknown) =>
     sendResponse({ ok: false, error: String(error) }),
   );
   return true; // sendResponse is called asynchronously

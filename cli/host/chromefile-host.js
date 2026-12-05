@@ -7640,6 +7640,7 @@ var SESSION_RETENTION_MS = 7 * 24 * 60 * 60 * 1e3;
 var MAX_PROMPT = 1e4;
 var MAX_FIELD2 = 2e3;
 var MAX_BODY = 2e5 + 100;
+var MAX_TITLE = 200;
 var HEADERS = [
   ["subject", "Subject"],
   ["from", "From"],
@@ -7656,7 +7657,7 @@ var SpawnError = class extends Error {
 };
 function parseSpawnParams(params) {
   if (!isObject(params)) throw new SpawnError("bad_request", "params must be an object");
-  const { prompt, email: email3, origin } = params;
+  const { prompt, email: email3, origin, title } = params;
   if (typeof prompt !== "string" || prompt.trim() === "") {
     throw new SpawnError("bad_request", "prompt must be a non-empty string");
   }
@@ -7676,7 +7677,14 @@ function parseSpawnParams(params) {
       parsedEmail[key] = value;
     }
   }
-  return { prompt, email: parsedEmail, origin: origin || "an unknown origin" };
+  if (title !== void 0 && title !== null && typeof title !== "string") {
+    throw new SpawnError("bad_request", "title must be a string or null");
+  }
+  return { prompt, email: parsedEmail, origin: origin || "an unknown origin", title: cleanTitle(title ?? "") || void 0 };
+}
+function cleanTitle(title) {
+  const flat = title.replace(/[\u0000-\u001f\u007f-\u009f]+/g, " ").replace(/\s+/g, " ").trim();
+  return flat.length > MAX_TITLE ? `${flat.slice(0, MAX_TITLE - 3)}...` : flat;
 }
 function neutralizeTags2(text2) {
   return text2.replace(/<(\/?)email>/gi, "&lt;$1email>");
@@ -7749,6 +7757,9 @@ var APPLESCRIPT = [
   "on run argv",
   "set targetDir to item 1 of argv",
   "set promptFile to item 2 of argv",
+  "set tabTitle to item 3 of argv",
+  'set nameFlag to ""',
+  'if tabTitle is not "" then set nameFlag to " --name " & quoted form of tabTitle',
   'tell application "iTerm2"',
   "activate",
   "if (count of windows) is 0 then",
@@ -7756,14 +7767,14 @@ var APPLESCRIPT = [
   "else",
   "tell current window to create tab with default profile",
   "end if",
-  'tell current session of current window to write text ("cd " & quoted form of targetDir & " && claude \\"$(cat " & quoted form of promptFile & ")\\"")',
+  'tell current session of current window to write text ("cd " & quoted form of targetDir & " && claude" & nameFlag & " \\"$(cat " & quoted form of promptFile & ")\\"")',
   "end tell",
   "end run"
 ];
 var OSASCRIPT_TIMEOUT_MS = 12e4;
-function runOsascript(cwd, file2, env = process.env) {
+function runOsascript(cwd, file2, title, env = process.env) {
   const binary = env.CHROMEFILE_OSASCRIPT || "/usr/bin/osascript";
-  const args = [...APPLESCRIPT.flatMap((line) => ["-e", line]), cwd, file2];
+  const args = [...APPLESCRIPT.flatMap((line) => ["-e", line]), cwd, file2, title];
   return new Promise((resolve, reject) => {
     execFile2(binary, args, { timeout: OSASCRIPT_TIMEOUT_MS }, (error62, _stdout, stderr) => {
       if (!error62) return resolve();
@@ -7782,7 +7793,7 @@ async function spawnClaude(params, env = process.env) {
   } catch (error62) {
     throw new SpawnError("internal", `Could not write the session file: ${error62.message}`);
   }
-  await runOsascript(cwd, file2, env);
+  await runOsascript(cwd, file2, parsed.title ?? "", env);
   return { file: file2, cwd };
 }
 

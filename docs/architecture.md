@@ -453,7 +453,7 @@ the mod. Each request is recorded in the popup's command log.
 ### External extensions
 
 A companion extension can reuse the host to open a Claude Code session, so it
-needs no native host of its own. Clawd Buttons, which puts Claude buttons on
+needs no native host of its own. Browser 2 Agent, which puts Claude buttons on
 pages such as Teams, is one. Its service worker sends:
 
 ```js

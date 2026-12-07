@@ -11,6 +11,13 @@ import {
 const url = "https://outlook.office.com/mail/inbox/id/abc";
 
 describe("parseUserScriptMessage", () => {
+  it("passes plan through for a mod, refuses auto and every other permission mode", () => {
+    const spawn = (permissionMode: unknown) => parseUserScriptMessage({ type: "claude.spawn", prompt: "x", permissionMode }, url);
+    expect(spawn("plan")).toMatchObject({ ok: true, params: { permissionMode: "plan" } });
+    expect(spawn("auto")).toMatchObject({ ok: false });
+    expect(spawn("bypassPermissions")).toMatchObject({ ok: false });
+  });
+
   it("passes a spawn title through, capped, and rejects a non-string one", () => {
     const spawn = (title: unknown) => parseUserScriptMessage({ type: "claude.spawn", prompt: "x", title }, url);
     const ok = spawn("t".repeat(300));
@@ -97,6 +104,20 @@ describe("parseExternalMessage", () => {
     expect(origin("https://outlook.office.com/mail/")).toBe("https://outlook.office.com");
     for (const value of ["http://example.com", "javascript:alert(1)", "chrome-extension://abc/x", "garbage", "", 5, null, undefined]) {
       expect(origin(value)).toBe("unknown");
+    }
+  });
+
+  it("passes an allowed permissionMode through and rejects anything else", () => {
+    const parse = (permissionMode: unknown) => parseExternalMessage({ ...spawn, permissionMode }, clawd);
+    for (const mode of ["plan", "auto"]) {
+      expect(parse(mode)).toMatchObject({ ok: true, params: { permissionMode: mode } });
+    }
+    for (const mode of [undefined, null]) {
+      const parsed = parse(mode);
+      expect(parsed.ok && parsed.method === "claude.spawn" ? "permissionMode" in parsed.params : true).toBe(false);
+    }
+    for (const mode of ["bypassPermissions", "dontAsk", "acceptEdits", "", 5, true]) {
+      expect(parse(mode)).toMatchObject({ ok: false, error: expect.stringMatching(/permissionMode/) });
     }
   });
 

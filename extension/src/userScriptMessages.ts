@@ -19,6 +19,9 @@ const MAX_FIELD = 2_000;
 const MAX_BODY = 200_000;
 // The tab title for a spawned session; the host cleans it again.
 const MAX_TITLE = 200;
+// The only permission modes a spawn may ask for; the host checks again.
+const PERMISSION_MODES = ["plan", "auto"] as const;
+export type PermissionMode = (typeof PERMISSION_MODES)[number];
 const TRUNCATED = "\n[truncated]";
 const EMAIL_FIELDS = ["subject", "from", "to", "cc", "date", "body"] as const;
 const MAX_TWEET_TEXT = 4_000;
@@ -35,6 +38,7 @@ export interface SpawnParams {
   email: Email | null;
   origin: string;
   title?: string;
+  permissionMode?: PermissionMode;
 }
 
 export interface Tweet {
@@ -58,12 +62,12 @@ export type Parsed =
   | { ok: false; error: string };
 
 /**
- * Accepts only `{ type: "claude.spawn", prompt, email?, title? }` and
+ * Accepts only `{ type: "claude.spawn", prompt, email?, title?, permissionMode? }` and
  * `{ type: "claude.draft", persona, tweet }`, with size caps.
  */
 export function parseUserScriptMessage(message: unknown, senderUrl: string | undefined): Parsed {
   if (!isObject(message)) return { ok: false, error: UNSUPPORTED };
-  if (message.type === "claude.spawn") return parseSpawn(message, senderUrl);
+  if (message.type === "claude.spawn") return parseSpawn(message, senderUrl, ["plan"]);
   if (message.type === "claude.draft") return parseDraft(message, senderUrl);
   return { ok: false, error: UNSUPPORTED };
 }
@@ -82,7 +86,7 @@ export function parseExternalMessage(
 ): Parsed {
   if (senderId === undefined || !allowed.includes(senderId)) return { ok: false, error: SENDER_NOT_ALLOWED };
   if (!isObject(message) || message.type !== "claude.spawn") return { ok: false, error: UNSUPPORTED };
-  return parseSpawn(message, httpsOrigin(message.origin));
+  return parseSpawn(message, httpsOrigin(message.origin), PERMISSION_MODES);
 }
 
 function httpsOrigin(value: unknown): string | undefined {
@@ -95,8 +99,11 @@ function httpsOrigin(value: unknown): string | undefined {
   }
 }
 
-function parseSpawn(message: Record<string, unknown>, senderUrl: string | undefined): Parsed {
-  const { prompt, email, title } = message;
+// Mods may ask only for plan mode: a mod runs without a trusted click, so it
+// never gets to start a session that approves actions on its own. Auto is
+// reserved for the allowlisted extensions, which act only on the user's click.
+function parseSpawn(message: Record<string, unknown>, senderUrl: string | undefined, allowedModes: readonly PermissionMode[]): Parsed {
+  const { prompt, email, title, permissionMode } = message;
   if (typeof prompt !== "string" || prompt.trim() === "") return { ok: false, error: "prompt must be a non-empty string" };
   if (prompt.length > MAX_PROMPT) return { ok: false, error: `prompt exceeds ${MAX_PROMPT} characters` };
   let parsedEmail: Email | null = null;
@@ -117,7 +124,11 @@ function parseSpawn(message: Record<string, unknown>, senderUrl: string | undefi
     }
   }
   if (title !== undefined && title !== null && typeof title !== "string") return { ok: false, error: "title must be a string or null" };
+  if (permissionMode !== undefined && permissionMode !== null && !allowedModes.includes(permissionMode as PermissionMode)) {
+    return { ok: false, error: `permissionMode must be one of ${allowedModes.join(", ")}, or null` };
+  }
   const params: SpawnParams = { prompt, email: parsedEmail, origin: originOf(senderUrl) };
+  if (permissionMode) params.permissionMode = permissionMode as PermissionMode;
   if (typeof title === "string" && title.trim() !== "") params.title = title.slice(0, MAX_TITLE);
   return { ok: true, method: "claude.spawn", params };
 }

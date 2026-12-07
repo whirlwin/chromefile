@@ -670,6 +670,7 @@ var MAX_PROMPT = 1e4;
 var MAX_FIELD = 2e3;
 var MAX_BODY = 2e5;
 var MAX_TITLE = 200;
+var PERMISSION_MODES = ["plan", "auto"];
 var TRUNCATED = "\n[truncated]";
 var EMAIL_FIELDS = ["subject", "from", "to", "cc", "date", "body"];
 var MAX_TWEET_TEXT = 4e3;
@@ -678,14 +679,14 @@ var TWEET_FIELDS = ["author", "handle", "url"];
 var PERSONA_NAME = /^[a-z][a-z0-9-]{0,31}$/;
 function parseUserScriptMessage(message, senderUrl) {
   if (!isObject2(message)) return { ok: false, error: UNSUPPORTED };
-  if (message.type === "claude.spawn") return parseSpawn(message, senderUrl);
+  if (message.type === "claude.spawn") return parseSpawn(message, senderUrl, ["plan"]);
   if (message.type === "claude.draft") return parseDraft(message, senderUrl);
   return { ok: false, error: UNSUPPORTED };
 }
 function parseExternalMessage(message, senderId, allowed = EXTERNAL_SPAWN_EXTENSIONS) {
   if (senderId === void 0 || !allowed.includes(senderId)) return { ok: false, error: SENDER_NOT_ALLOWED };
   if (!isObject2(message) || message.type !== "claude.spawn") return { ok: false, error: UNSUPPORTED };
-  return parseSpawn(message, httpsOrigin(message.origin));
+  return parseSpawn(message, httpsOrigin(message.origin), PERMISSION_MODES);
 }
 function httpsOrigin(value) {
   if (typeof value !== "string") return void 0;
@@ -696,8 +697,8 @@ function httpsOrigin(value) {
     return void 0;
   }
 }
-function parseSpawn(message, senderUrl) {
-  const { prompt, email, title } = message;
+function parseSpawn(message, senderUrl, allowedModes) {
+  const { prompt, email, title, permissionMode } = message;
   if (typeof prompt !== "string" || prompt.trim() === "") return { ok: false, error: "prompt must be a non-empty string" };
   if (prompt.length > MAX_PROMPT) return { ok: false, error: `prompt exceeds ${MAX_PROMPT} characters` };
   let parsedEmail = null;
@@ -718,7 +719,11 @@ function parseSpawn(message, senderUrl) {
     }
   }
   if (title !== void 0 && title !== null && typeof title !== "string") return { ok: false, error: "title must be a string or null" };
+  if (permissionMode !== void 0 && permissionMode !== null && !allowedModes.includes(permissionMode)) {
+    return { ok: false, error: `permissionMode must be one of ${allowedModes.join(", ")}, or null` };
+  }
   const params = { prompt, email: parsedEmail, origin: originOf(senderUrl) };
+  if (permissionMode) params.permissionMode = permissionMode;
   if (typeof title === "string" && title.trim() !== "") params.title = title.slice(0, MAX_TITLE);
   return { ok: true, method: "claude.spawn", params };
 }

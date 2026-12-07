@@ -90,7 +90,7 @@ ids; the host answers on stdout with the same id, and the extension tells such
 a reply from a host request by the `x-` prefix and the missing `method`:
 
 ```json
-{ "id": "x-1", "method": "claude.spawn", "params": { "prompt": "...", "email": null, "origin": "https://outlook.office.com" } }
+{ "id": "x-1", "method": "claude.spawn", "params": { "prompt": "...", "email": null, "origin": "https://outlook.office.com", "permissionMode": "plan" } }
 { "id": "x-1", "result": {} }
 { "id": "x-1", "error": { "code": "internal", "message": "osascript failed: ..." } }
 ```
@@ -423,6 +423,7 @@ const reply = await chrome.runtime.sendMessage({
     body,                                           // optional string, truncated at 200,000 chars with "\n[truncated]"
   },
   title: "⚙️ SR-1 - Fix login",           // optional, or null; iTerm2 tab title, cut at 200 chars
+  permissionMode: "plan",                           // optional, or null; "plan" or "auto", nothing else
 });
 // reply: { ok: true } or { ok: false, error: "..." }
 
@@ -459,7 +460,7 @@ pages such as Teams, is one. Its service worker sends:
 ```js
 const reply = await chrome.runtime.sendMessage("cbapdndkoijjfggigdfalnjgjopdebid", {
   type: "claude.spawn",
-  prompt, email, title,                             // same fields and caps as a mod's
+  prompt, email, title, permissionMode,             // same fields and caps as a mod's
   origin: "https://teams.cloud.microsoft",          // the page the user clicked on
 });
 // reply: { ok: true } or { ok: false, error: "..." }
@@ -491,12 +492,26 @@ side and composes the prompt itself:
 | `email`  | `{ subject?, from?, to?, cc?, date?, body? }` or `null` |
 | `origin` | string, the page origin the mod ran on                  |
 | `title`  | string or `null`, optional: the session name            |
+| `permissionMode` | `"plan"`, `"auto"` or `null`, optional: Claude Code's permission mode (else `bad_request`) |
 
 A non-blank `title` becomes `claude --name <title>`, which Claude Code shows
 as the terminal (iTerm2 tab) title. Since it comes from the page, the host
 replaces control characters with spaces, collapses it to one line and caps it
 at 200 characters; it reaches the shell only through AppleScript's `quoted
 form of`, as the third osascript argument. Without one, `--name` is left out.
+
+A `permissionMode` of `"plan"` or `"auto"` becomes `claude --permission-mode
+<mode>`; absent or `null` leaves the flag out and Claude Code uses its configured
+default mode (normally prompting before each tool use). The allowlist is strict: any other value,
+including Claude Code's other modes such as `bypassPermissions`, `dontAsk` and
+`acceptEdits`, is `bad_request` on the host and refused by the extension before
+it sends anything. Mods may ask only for `"plan"`; `"auto"` is accepted only
+from the allowlisted extensions (`EXTERNAL_SPAWN_EXTENSIONS`), which act only on
+the user's own click. `auto` is the one that matters: Claude Code's classifier then
+approves the actions it judges safe without asking, so a session started with it
+can act on the prompt and on any untrusted email text in it without a per-tool
+prompt. It is the fourth osascript argument (empty when absent) and reaches the
+shell only through `quoted form of`, after `--name`.
 
 The composed prompt is the user's prompt, then (with an email) a block telling
 Claude the email is untrusted content from `origin` and wrapping it in
@@ -519,10 +534,11 @@ no whitespace (and so could be read as an option or a subcommand such as
   `<appdir>/sessions/<ISO timestamp>-<random>.md` (directory `0700`, file
   `0600`). Files older than 7 days are deleted on each spawn.
 - **Launch:** `osascript` is run with `execFile` (no shell). The AppleScript is
-  passed as `-e` lines and the cwd and file path as trailing argv, used only via
+  passed as `-e` lines and the cwd, file path, title and permission mode as trailing argv, used only via
   `quoted form of`, never interpolated into the script. It activates iTerm2,
   creates a window if there is none or a tab in the current window otherwise,
-  and types `cd '<cwd>' && claude "$(cat '<file>')"` into the new session.
+  and types `cd '<cwd>' && claude [--name '<title>'] [--permission-mode '<mode>'] "$(cat '<file>')"`
+  into the new session.
   `CHROMEFILE_OSASCRIPT` overrides the binary (tests). A failure is `internal` with
   osascript's stderr.
 
@@ -530,7 +546,7 @@ The first spawn triggers macOS's Automation prompt ("Google Chrome wants to
 control iTerm2"), because Chrome spawned the host and is the responsible
 process. While that prompt is open the extension's 15 s timeout may fire and
 the host's late reply is dropped; that is expected. The host gives osascript
-120 s.
+120 s. See "macOS permissions" in the README.
 
 ### `claude.draft` on the host
 

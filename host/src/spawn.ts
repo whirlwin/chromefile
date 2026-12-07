@@ -18,6 +18,10 @@ const MAX_FIELD = 2_000;
 const MAX_BODY = 200_000 + 100;
 // The session name doubles as the iTerm2 tab title (`claude --name`).
 export const MAX_TITLE = 200;
+// The only modes a caller may ask for. Anything else, including bypassPermissions
+// and the other Claude Code modes, is refused.
+export const PERMISSION_MODES = ["plan", "auto"] as const;
+export type PermissionMode = (typeof PERMISSION_MODES)[number];
 
 const HEADERS = [
   ["subject", "Subject"],
@@ -42,6 +46,8 @@ export interface SpawnParams {
   origin: string;
   /** iTerm2 tab title, already cleaned; absent lets Claude Code pick one. */
   title?: string;
+  /** Claude Code permission mode for the session; absent means its default. */
+  permissionMode?: PermissionMode;
 }
 
 export class SpawnError extends Error {
@@ -55,7 +61,7 @@ export class SpawnError extends Error {
 
 export function parseSpawnParams(params: unknown): SpawnParams {
   if (!isObject(params)) throw new SpawnError("bad_request", "params must be an object");
-  const { prompt, email, origin, title } = params;
+  const { prompt, email, origin, title, permissionMode } = params;
   if (typeof prompt !== "string" || prompt.trim() === "") {
     throw new SpawnError("bad_request", "prompt must be a non-empty string");
   }
@@ -78,7 +84,16 @@ export function parseSpawnParams(params: unknown): SpawnParams {
   if (title !== undefined && title !== null && typeof title !== "string") {
     throw new SpawnError("bad_request", "title must be a string or null");
   }
-  return { prompt, email: parsedEmail, origin: origin || "an unknown origin", title: cleanTitle(title ?? "") || undefined };
+  if (permissionMode !== undefined && permissionMode !== null && !PERMISSION_MODES.includes(permissionMode as PermissionMode)) {
+    throw new SpawnError("bad_request", `permissionMode must be one of ${PERMISSION_MODES.join(", ")}, or null`);
+  }
+  return {
+    prompt,
+    email: parsedEmail,
+    origin: origin || "an unknown origin",
+    title: cleanTitle(title ?? "") || undefined,
+    permissionMode: (permissionMode as PermissionMode | null | undefined) ?? undefined,
+  };
 }
 
 /**
@@ -180,9 +195,10 @@ function pruneSessions(sessions: string, now: number): void {
   }
 }
 
-// cwd, file and title arrive as argv and are only ever used through `quoted
-// form of`, so none of them is interpolated into script text. An empty title
-// leaves `--name` out and Claude Code picks the tab title itself.
+// cwd, file, title and permission mode arrive as argv and are only ever used
+// through `quoted form of`, so none of them is interpolated into script text.
+// An empty title leaves `--name` out and Claude Code picks the tab title
+// itself; an empty permission mode leaves `--permission-mode` out.
 export const APPLESCRIPT = [
   "on run argv",
   "set targetDir to item 1 of argv",
@@ -190,6 +206,9 @@ export const APPLESCRIPT = [
   "set tabTitle to item 3 of argv",
   'set nameFlag to ""',
   'if tabTitle is not "" then set nameFlag to " --name " & quoted form of tabTitle',
+  "set permMode to item 4 of argv",
+  'set permFlag to ""',
+  'if permMode is not "" then set permFlag to " --permission-mode " & quoted form of permMode',
   'tell application "iTerm2"',
   "activate",
   "if (count of windows) is 0 then",
@@ -197,7 +216,7 @@ export const APPLESCRIPT = [
   "else",
   "tell current window to create tab with default profile",
   "end if",
-  'tell current session of current window to write text ("cd " & quoted form of targetDir & " && claude" & nameFlag & " \\"$(cat " & quoted form of promptFile & ")\\"")',
+  'tell current session of current window to write text ("cd " & quoted form of targetDir & " && claude" & nameFlag & permFlag & " \\"$(cat " & quoted form of promptFile & ")\\"")',
   "end tell",
   "end run",
 ];
@@ -205,9 +224,9 @@ export const APPLESCRIPT = [
 // Long enough for the user to answer macOS's first-run Automation prompt.
 const OSASCRIPT_TIMEOUT_MS = 120_000;
 
-export function runOsascript(cwd: string, file: string, title: string, env: NodeJS.ProcessEnv = process.env): Promise<void> {
+export function runOsascript(cwd: string, file: string, title: string, permissionMode: string, env: NodeJS.ProcessEnv = process.env): Promise<void> {
   const binary = env.CHROMEFILE_OSASCRIPT || "/usr/bin/osascript";
-  const args = [...APPLESCRIPT.flatMap((line) => ["-e", line]), cwd, file, title];
+  const args = [...APPLESCRIPT.flatMap((line) => ["-e", line]), cwd, file, title, permissionMode];
   return new Promise((resolve, reject) => {
     execFile(binary, args, { timeout: OSASCRIPT_TIMEOUT_MS }, (error, _stdout, stderr) => {
       if (!error) return resolve();
@@ -227,6 +246,6 @@ export async function spawnClaude(params: unknown, env: NodeJS.ProcessEnv = proc
   } catch (error) {
     throw new SpawnError("internal", `Could not write the session file: ${(error as Error).message}`);
   }
-  await runOsascript(cwd, file, parsed.title ?? "", env);
+  await runOsascript(cwd, file, parsed.title ?? "", parsed.permissionMode ?? "", env);
   return { file, cwd };
 }

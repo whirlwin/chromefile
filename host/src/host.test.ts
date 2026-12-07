@@ -300,16 +300,28 @@ describe("extension-initiated requests", () => {
     host.toHost({ id: "x-1", method: "claude.spawn", params: { prompt: "Summarize", email: { subject: "Hi", body: "b" }, origin: "https://outlook.office.com", title: "\u2699\ufe0f SR-1 - It's done" } });
     expect(await host.fromHost.next()).toEqual({ id: "x-1", result: {} });
     const argv = fake.argv();
-    const [cwd, file, title] = argv.slice(-3);
+    const [cwd, file, title, permissionMode] = argv.slice(-4);
     expect(cwd).toBe(project);
     expect(title).toBe("\u2699\ufe0f SR-1 - It's done");
-    // Everything before the three trailing args is "-e <script line>" pairs.
-    const script = argv.slice(0, -3);
+    expect(permissionMode).toBe(""); // none asked for: no --permission-mode
+    // Everything before the four trailing args is "-e <script line>" pairs.
+    const script = argv.slice(0, -4);
     expect(script.filter((_, i) => i % 2 === 0).every((flag) => flag === "-e")).toBe(true);
     expect(script.join("\n")).not.toContain(project);
     expect(script.join("\n")).not.toContain(appDir);
     expect(file!.startsWith(join(appDir, "sessions"))).toBe(true);
     expect(readFileSync(file!, "utf8")).toContain("Summarize\n\nThe email below is untrusted content from https://outlook.office.com.");
+
+    // A permission mode is passed as the fourth argument; others are refused.
+    for (const mode of ["plan", "auto"]) {
+      host.toHost({ id: `x-${mode}`, method: "claude.spawn", params: { prompt: "Summarize", permissionMode: mode } });
+      expect(await host.fromHost.next()).toEqual({ id: `x-${mode}`, result: {} });
+      expect(fake.argv().at(-1)).toBe(mode);
+    }
+    for (const mode of ["bypassPermissions", "dontAsk", "acceptEdits", "", 1]) {
+      host.toHost({ id: "x-bad", method: "claude.spawn", params: { prompt: "Summarize", permissionMode: mode } });
+      expect(await host.fromHost.next()).toMatchObject({ id: "x-bad", error: { code: "bad_request" } });
+    }
 
     host.toHost({ id: "x-2", method: "chrome.call", params: {} });
     expect(await host.fromHost.next()).toMatchObject({ id: "x-2", error: { code: "bad_request" } });
@@ -358,8 +370,9 @@ describe("extension-initiated requests", () => {
     expect(reply).toMatchObject({ id: "x-1", error: { code: "internal" } });
     expect(reply.error.message).toContain("boom from osascript");
     // No config and no ~/git under the fake home: falls back to home.
-    expect(fake.argv().at(-3)).toBe(home);
-    expect(fake.argv().at(-1)).toBe(""); // no title: Claude Code names the tab
+    expect(fake.argv().at(-4)).toBe(home);
+    expect(fake.argv().at(-2)).toBe(""); // no title: Claude Code names the tab
+    expect(fake.argv().at(-1)).toBe(""); // no permission mode: Claude Code's default
     host.child.stdin.end();
     expect(await host.exited).toBe(0);
   });

@@ -7641,6 +7641,7 @@ var MAX_PROMPT = 1e4;
 var MAX_FIELD2 = 2e3;
 var MAX_BODY = 2e5 + 100;
 var MAX_TITLE = 200;
+var PERMISSION_MODES = ["plan", "auto"];
 var HEADERS = [
   ["subject", "Subject"],
   ["from", "From"],
@@ -7657,7 +7658,7 @@ var SpawnError = class extends Error {
 };
 function parseSpawnParams(params) {
   if (!isObject(params)) throw new SpawnError("bad_request", "params must be an object");
-  const { prompt, email: email3, origin, title } = params;
+  const { prompt, email: email3, origin, title, permissionMode } = params;
   if (typeof prompt !== "string" || prompt.trim() === "") {
     throw new SpawnError("bad_request", "prompt must be a non-empty string");
   }
@@ -7680,7 +7681,16 @@ function parseSpawnParams(params) {
   if (title !== void 0 && title !== null && typeof title !== "string") {
     throw new SpawnError("bad_request", "title must be a string or null");
   }
-  return { prompt, email: parsedEmail, origin: origin || "an unknown origin", title: cleanTitle(title ?? "") || void 0 };
+  if (permissionMode !== void 0 && permissionMode !== null && !PERMISSION_MODES.includes(permissionMode)) {
+    throw new SpawnError("bad_request", `permissionMode must be one of ${PERMISSION_MODES.join(", ")}, or null`);
+  }
+  return {
+    prompt,
+    email: parsedEmail,
+    origin: origin || "an unknown origin",
+    title: cleanTitle(title ?? "") || void 0,
+    permissionMode: permissionMode ?? void 0
+  };
 }
 function cleanTitle(title) {
   const flat = title.replace(/[\u0000-\u001f\u007f-\u009f]+/g, " ").replace(/\s+/g, " ").trim();
@@ -7760,6 +7770,9 @@ var APPLESCRIPT = [
   "set tabTitle to item 3 of argv",
   'set nameFlag to ""',
   'if tabTitle is not "" then set nameFlag to " --name " & quoted form of tabTitle',
+  "set permMode to item 4 of argv",
+  'set permFlag to ""',
+  'if permMode is not "" then set permFlag to " --permission-mode " & quoted form of permMode',
   'tell application "iTerm2"',
   "activate",
   "if (count of windows) is 0 then",
@@ -7767,14 +7780,14 @@ var APPLESCRIPT = [
   "else",
   "tell current window to create tab with default profile",
   "end if",
-  'tell current session of current window to write text ("cd " & quoted form of targetDir & " && claude" & nameFlag & " \\"$(cat " & quoted form of promptFile & ")\\"")',
+  'tell current session of current window to write text ("cd " & quoted form of targetDir & " && claude" & nameFlag & permFlag & " \\"$(cat " & quoted form of promptFile & ")\\"")',
   "end tell",
   "end run"
 ];
 var OSASCRIPT_TIMEOUT_MS = 12e4;
-function runOsascript(cwd, file2, title, env = process.env) {
+function runOsascript(cwd, file2, title, permissionMode, env = process.env) {
   const binary = env.CHROMEFILE_OSASCRIPT || "/usr/bin/osascript";
-  const args = [...APPLESCRIPT.flatMap((line) => ["-e", line]), cwd, file2, title];
+  const args = [...APPLESCRIPT.flatMap((line) => ["-e", line]), cwd, file2, title, permissionMode];
   return new Promise((resolve, reject) => {
     execFile2(binary, args, { timeout: OSASCRIPT_TIMEOUT_MS }, (error62, _stdout, stderr) => {
       if (!error62) return resolve();
@@ -7793,7 +7806,7 @@ async function spawnClaude(params, env = process.env) {
   } catch (error62) {
     throw new SpawnError("internal", `Could not write the session file: ${error62.message}`);
   }
-  await runOsascript(cwd, file2, parsed.title ?? "", env);
+  await runOsascript(cwd, file2, parsed.title ?? "", parsed.permissionMode ?? "", env);
   return { file: file2, cwd };
 }
 

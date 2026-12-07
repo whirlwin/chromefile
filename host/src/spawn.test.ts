@@ -108,11 +108,25 @@ describe("title", () => {
   });
 });
 
+describe("permissionMode", () => {
+  it("accepts only plan and auto, and is optional", () => {
+    expect(parseSpawnParams({ prompt: "x" }).permissionMode).toBeUndefined();
+    expect(parseSpawnParams({ prompt: "x", permissionMode: null }).permissionMode).toBeUndefined();
+    expect(parseSpawnParams({ prompt: "x", permissionMode: "plan" }).permissionMode).toBe("plan");
+    expect(parseSpawnParams({ prompt: "x", permissionMode: "auto" }).permissionMode).toBe("auto");
+    for (const mode of ["bypassPermissions", "dontAsk", "acceptEdits", "default", "Plan", "plan ", "", 1, true, {}, ["plan"]]) {
+      expect(() => parseSpawnParams({ prompt: "x", permissionMode: mode })).toThrow(/permissionMode/);
+    }
+  });
+});
+
 describe("APPLESCRIPT", () => {
   it("takes cwd and file from argv and never embeds them", () => {
     expect(APPLESCRIPT[0]).toBe("on run argv");
     expect(APPLESCRIPT.join("\n")).toContain("quoted form of targetDir");
     expect(APPLESCRIPT.join("\n")).toContain("quoted form of promptFile");
     expect(APPLESCRIPT.join("\n")).toContain("quoted form of tabTitle");
+    expect(APPLESCRIPT.join("\n")).toContain("quoted form of permMode");
+    expect(APPLESCRIPT.join("\n")).toContain("item 4 of argv");
   });
 });

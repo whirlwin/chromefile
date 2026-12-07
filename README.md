@@ -90,6 +90,8 @@ Before running `chromefile install`, start Chrome with a window open, turn on **
 
 Then restart Claude Code and ask it to run `bridge_status`. `chromefile status` shows each piece without changing anything.
 
+**macOS permissions.** Opening the terminal for a spawned Claude Code session needs macOS Automation permission for Google Chrome to control iTerm2. Chrome starts the native host, so Chrome is the app macOS asks about. The first spawn shows "Google Chrome wants to control iTerm2"; choose **Allow** and macOS remembers it. While that prompt is open the extension's 15 s timeout can fire, so the very first click may report an error even though the tab opens after you choose Allow (the host waits up to 120 s for osascript). If you chose Don't Allow, every spawn fails with `osascript failed` until you turn it back on in System Settings > Privacy & Security > Automation > Google Chrome > iTerm2. Accessibility (for your terminal app) and Allow JavaScript from Apple Events are needed only by the CLI's `install`, `uninstall` and `apply`, not for spawning.
+
 ### Tools
 
 | Tool | What it does |
@@ -164,7 +166,9 @@ Clicking it opens a small **Ask Claude** dialog next to the button: a prompt box
 
 Setup: apply `chrome.yaml` with `scripts/chrome-apply.sh` (it registers the mod through the extension), and have **Allow User Scripts** on (`chromefile install` turns it on) and iTerm2 installed. Reload Outlook afterwards.
 
-Be aware of what this combines: your private email, content written by whoever sent it (which can carry prompt injection) and a Claude that can run shell commands. Two things keep that in check: the button only acts on your own trusted click or keypress (synthetic events from page scripts or email content are ignored, and email HTML is never injected), and the result is an interactive session you watch, with Claude Code's permission prompts in front of every tool use. Read what it proposes before approving, especially for mail from people you don't know.
+Be aware of what this combines: your private email, content written by whoever sent it (which can carry prompt injection) and a Claude that can run shell commands. Two things keep that in check: the button only acts on your own trusted click or keypress (synthetic events from page scripts or email content are ignored, and email HTML is never injected), and the result is an interactive session you watch. By default, and in a session started with `permissionMode` `"plan"`, Claude Code's permission prompts stand in front of tool use. An allowlisted extension can instead ask for `permissionMode` `"auto"` (the Auto button in Browser 2 Agent does; mods may ask only for `"plan"`): Claude Code's classifier then approves the actions it judges safe without asking, so there is no prompt per tool use, and untrusted content such as email text reaches a session that can act on its own. Only `plan` and `auto` are accepted; anything else, `bypassPermissions` included, is refused. Read what the session proposes or does, especially for mail from people you don't know.
+
+`claude.spawn` takes `prompt`, optionally `email`, `title` and `permissionMode` (`"plan"`, or `"auto"` from an allowlisted extension only; omit it for Claude Code's default); see [docs/architecture.md](docs/architecture.md#user-script-messaging-contract) for the full contract.
 
 The mod finds Outlook's elements by their English accessibility labels, so it does nothing in a localized Outlook. To test it without an account, open [`mods/test/outlook-fixture.html`](mods/test/outlook-fixture.html), a copy of Outlook's DOM with a stubbed extension API (see the comment at its top).
 

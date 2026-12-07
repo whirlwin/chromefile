@@ -75,6 +75,12 @@ describe("parseExternalMessage", () => {
   const clawd = "ifijanjjndpinimkbobdpkejgdepfddf";
   const spawn = { type: "claude.spawn", prompt: "Reply", title: "t", origin: "https://teams.cloud.microsoft/v2/?x=1" };
 
+  it("allowlists Browser 2 Agent both unpacked and from the Chrome Web Store", () => {
+    for (const id of ["ifijanjjndpinimkbobdpkejgdepfddf", "kjdbfiikhillaafopiklhjhjcioejedh"]) {
+      expect(parseExternalMessage({ ...spawn, permissionMode: "auto" }, id)).toMatchObject({ ok: true, params: { permissionMode: "auto" } });
+    }
+  });
+
   it("accepts claude.spawn from an allowlisted extension with the page origin", () => {
     expect(parseExternalMessage(spawn, clawd)).toEqual({
       ok: true,

@@ -5,7 +5,10 @@ var DUPLICATES_KEY = "duplicates";
 var STATUS_KEY = "status";
 var LOG_KEY = "log";
 var LOG_LIMIT = 50;
-var EXTERNAL_SPAWN_EXTENSIONS = ["ifijanjjndpinimkbobdpkejgdepfddf"];
+var EXTERNAL_SPAWN_EXTENSIONS = [
+  "ifijanjjndpinimkbobdpkejgdepfddf",
+  "kjdbfiikhillaafopiklhjhjcioejedh"
+];
 function userScriptsHint(extensionId) {
   return `Enable 'Allow User Scripts' on the extension's Details page (chrome://extensions/?id=${extensionId})`;
 }

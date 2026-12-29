@@ -1,8 +1,20 @@
+import { execFileSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, readdirSync, readFileSync, statSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
-import { APPLESCRIPT, cleanTitle, composePrompt, parseSpawnParams, resolveCwd, SESSION_RETENTION_MS, writeSessionFile } from "./spawn";
+import {
+  AGENTS,
+  APPLESCRIPT,
+  cleanTitle,
+  COMMAND_SCRIPT,
+  composePrompt,
+  parseSpawnParams,
+  resolveAgent,
+  resolveCwd,
+  SESSION_RETENTION_MS,
+  writeSessionFile,
+} from "./spawn";
 
 const origin = "https://outlook.office.com";
 
@@ -48,6 +60,69 @@ describe("composePrompt", () => {
       "Prompt: --dangerously-skip-permissions",
     );
     expect(composePrompt({ prompt: "update", email: null, origin })).toBe("Prompt: update");
+    expect(composePrompt({ prompt: "-x", email: null, origin, permissionMode: "auto" }, "opencode")).toMatch(/^Prompt: -x\n\n/);
+  });
+
+  it("adds the agent's auto notice after the prompt and before the email, only in auto mode", () => {
+    for (const agent of ["claude", "opencode"] as const) {
+      const notice = AGENTS[agent].autoNotice;
+      expect(composePrompt({ prompt: "Fix it", email: null, origin, permissionMode: "auto" }, agent)).toBe(`Fix it\n\n${notice}`);
+      const withEmail = composePrompt({ prompt: "Fix it", email: { body: "b" }, origin, permissionMode: "auto" }, agent);
+      expect(withEmail.startsWith(`Fix it\n\n${notice}\n\nThe email below`)).toBe(true);
+      expect(composePrompt({ prompt: "Fix it", email: null, origin, permissionMode: "plan" }, agent)).toBe("Fix it");
+      expect(composePrompt({ prompt: "Fix it", email: null, origin }, agent)).toBe("Fix it");
+    }
+    expect(AGENTS.claude.autoNotice).toContain("Claude Code's auto mode");
+    expect(AGENTS.opencode.autoNotice).toContain("opencode with --auto");
+    expect(composePrompt({ prompt: "Fix it", email: null, origin, permissionMode: "auto" })).toContain("Claude Code's auto mode");
+  });
+});
+
+describe("resolveAgent", () => {
+  const app = (config?: unknown) => {
+    const dir = mkdtempSync(join(tmpdir(), "chromefile-app-"));
+    if (config !== undefined) writeFileSync(join(dir, "config.json"), JSON.stringify(config));
+    return dir;
+  };
+
+  it("defaults to claude and accepts the known agents", () => {
+    expect(resolveAgent(app())).toBe("claude");
+    expect(resolveAgent(app({ claude: { cwd: "/x" } }))).toBe("claude");
+    expect(resolveAgent(app({ agent: "claude" }))).toBe("claude");
+    expect(resolveAgent(app({ agent: "opencode" }))).toBe("opencode");
+  });
+
+  it("refuses an unknown agent, naming it and the allowed ones", () => {
+    for (const agent of ["codex", "Claude", "", "toString", "__proto__", 1, null, ["claude"]]) {
+      expect(() => resolveAgent(app({ agent }))).toThrow(
+        expect.objectContaining({ code: "internal", message: expect.stringMatching(/"agent" in config.json is .*; it must be one of claude, opencode/) }),
+      );
+    }
+    expect(() => resolveAgent(app({ agent: "codex" }))).toThrow('"agent" in config.json is "codex"');
+  });
+});
+
+describe("AGENTS config", () => {
+  const home = "/Users/me";
+
+  it("claude needs no config file", () => {
+    for (const mode of [undefined, "plan", "auto"] as const) expect(AGENTS.claude.config(mode, home)).toBeUndefined();
+  });
+
+  it("opencode: nothing by default, the plan agent in plan mode, deny rules in auto mode", () => {
+    expect(AGENTS.opencode.config(undefined, home)).toBeUndefined();
+    expect(AGENTS.opencode.config("plan", home)).toEqual({ default_agent: "plan" });
+    const { permissions } = AGENTS.opencode.config("auto", home) as { permissions: { action: string; resource: string; effect: string }[] };
+    const rules = permissions.map((r) => `${r.action}:${r.resource}=${r.effect}`);
+    for (const command of ["git push", "gh", "curl", "wget"]) {
+      expect(rules).toContain(`shell:${command}=deny`);
+      expect(rules).toContain(`shell:${command} *=deny`);
+    }
+    for (const resource of ["*.env", "*.env.*", "/Users/me/.ssh/*"]) expect(rules).toContain(`read:${resource}=deny`);
+    // The last matching rule wins, so read-only gh allows must follow the gh deny.
+    expect(rules.indexOf("shell:gh pr view *=allow")).toBeGreaterThan(rules.indexOf("shell:gh *=deny"));
+    expect(rules.indexOf("shell:gh issue view *=allow")).toBeGreaterThan(rules.indexOf("shell:gh *=deny"));
+    expect(rules.filter((r) => r.endsWith("=allow")).every((r) => r.startsWith("shell:gh "))).toBe(true);
   });
 });
 
@@ -93,6 +168,17 @@ describe("writeSessionFile", () => {
     expect(readdirSync(join(dir, "sessions"))).toEqual([second.split("/").at(-1)]);
     expect(second).toMatch(/sessions\/\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}-\d{3}Z-[0-9a-f]{8}\.md$/);
   });
+
+  it("writes private config files and prunes old ones too", () => {
+    const dir = mkdtempSync(join(tmpdir(), "chromefile-app-"));
+    const first = writeSessionFile(dir, "{}", new Date(), ".json");
+    expect(first).toMatch(/-[0-9a-f]{8}\.json$/);
+    expect(statSync(first).mode & 0o777).toBe(0o600);
+    const stale = new Date(Date.now() - SESSION_RETENTION_MS - 60_000);
+    utimesSync(first, stale, stale);
+    const second = writeSessionFile(dir, "prompt");
+    expect(readdirSync(join(dir, "sessions"))).toEqual([second.split("/").at(-1)]);
+  });
 });
 
 describe("title", () => {
@@ -128,5 +214,26 @@ describe("APPLESCRIPT", () => {
     expect(APPLESCRIPT.join("\n")).toContain("quoted form of tabTitle");
     expect(APPLESCRIPT.join("\n")).toContain("quoted form of permMode");
     expect(APPLESCRIPT.join("\n")).toContain("item 4 of argv");
+    expect(APPLESCRIPT.join("\n")).toContain("set agentName to item 5 of argv");
+    expect(APPLESCRIPT.join("\n")).toContain("quoted form of configFile");
+  });
+
+  it("names the iTerm2 session after the title for agents other than claude", () => {
+    expect(APPLESCRIPT).toContain('if agentName is not "claude" and tabTitle is not "" then set name to tabTitle');
+  });
+
+  // Runs just the command-building lines (no iTerm2) through the real osascript.
+  it.skipIf(process.platform !== "darwin")("builds each agent's command line", () => {
+    const script = ["on run argv", ...COMMAND_SCRIPT, "return shellCommand", "end run"].flatMap((line) => ["-e", line]);
+    const render = (agent: string, mode: string, title: string, config = "") =>
+      execFileSync("/usr/bin/osascript", [...script, "/my proj", "/app/s/p.md", title, mode, agent, config], { encoding: "utf8" }).trim();
+    const prompt = `"$(cat '/app/s/p.md')"`;
+    expect(render("claude", "", "")).toBe(`cd '/my proj' && claude ${prompt}`);
+    expect(render("claude", "plan", "It's")).toBe(`cd '/my proj' && claude --name 'It'\\''s' --permission-mode 'plan' ${prompt}`);
+    expect(render("claude", "auto", "T")).toBe(`cd '/my proj' && claude --name 'T' --permission-mode 'auto' ${prompt}`);
+    expect(render("opencode", "", "T")).toBe(`cd '/my proj' && opencode --standalone --prompt ${prompt}`);
+    const env = `OPENCODE_CONFIG_CONTENT="$(cat '/app/s/c.json')"`;
+    expect(render("opencode", "plan", "T", "/app/s/c.json")).toBe(`cd '/my proj' && ${env} opencode --standalone --prompt ${prompt}`);
+    expect(render("opencode", "auto", "T", "/app/s/c.json")).toBe(`cd '/my proj' && ${env} opencode --standalone --auto --prompt ${prompt}`);
   });
 });

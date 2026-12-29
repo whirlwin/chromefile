@@ -399,12 +399,13 @@ document.dispatchEvent(new CustomEvent("chromefile:request", {
 ## Extension-initiated requests (mods to Claude Code)
 
 A mod running in the `USER_SCRIPT` world can ask the bridge to open a new
-interactive Claude Code session in a new tab of the current iTerm2 window
-(`claude.spawn`), or for a short draft reply to a post on X in a persona's voice
+interactive coding-agent session (Claude Code by default, or opencode) in a new
+tab of the current iTerm2 window (`claude.spawn`; the method keeps its name
+whichever agent opens), or for a short draft reply to a post on X in a persona's voice
 (`claude.draft`).
 
 ```
-mod ──chrome.runtime.sendMessage──▶ extension ──{id:"x-n", method:"claude.spawn"}──▶ chromefile host ──osascript──▶ iTerm2: claude "<prompt>"
+mod ──chrome.runtime.sendMessage──▶ extension ──{id:"x-n", method:"claude.spawn"}──▶ chromefile host ──osascript──▶ iTerm2: claude "<prompt>" (or opencode --prompt "<prompt>")
 mod ──chrome.runtime.sendMessage──▶ extension ──{id:"x-n", method:"claude.draft"}──▶ chromefile host ──execFile──▶ claude -p (no tools) ──▶ { text }
 ```
 
@@ -492,17 +493,28 @@ side and composes the prompt itself:
 | `email`  | `{ subject?, from?, to?, cc?, date?, body? }` or `null` |
 | `origin` | string, the page origin the mod ran on                  |
 | `title`  | string or `null`, optional: the session name            |
-| `permissionMode` | `"plan"`, `"auto"` or `null`, optional: Claude Code's permission mode (else `bad_request`) |
+| `permissionMode` | `"plan"`, `"auto"` or `null`, optional: the agent's permission mode (else `bad_request`) |
+
+**Agent.** `"agent"` in config.json picks what opens: `"claude"` (the default,
+also when there is no config) or `"opencode"`. Any other value fails the spawn
+with `internal` and a message naming the value and the allowed ones, rather
+than quietly opening a different agent. The agent is read on every spawn. The
+per-agent parts live in `AGENTS` in `host/src/spawn.ts` (the auto-mode notice
+and the per-session config) and in the AppleScript's branch on the agent name
+(the command line).
 
 A non-blank `title` becomes `claude --name <title>`, which Claude Code shows
-as the terminal (iTerm2 tab) title. Since it comes from the page, the host
+as the terminal (iTerm2 tab) title; for opencode the AppleScript sets the new
+iTerm2 session's name to it instead (opencode may still retitle the tab
+itself). Since it comes from the page, the host
 replaces control characters with spaces, collapses it to one line and caps it
 at 200 characters; it reaches the shell only through AppleScript's `quoted
 form of`, as the third osascript argument. Without one, `--name` is left out.
 
 A `permissionMode` of `"plan"` or `"auto"` becomes `claude --permission-mode
 <mode>`; absent or `null` leaves the flag out and Claude Code uses its configured
-default mode (normally prompting before each tool use). The allowlist is strict: any other value,
+default mode (normally prompting before each tool use). For opencode see
+[opencode](#opencode) below. The allowlist is strict: any other value,
 including Claude Code's other modes such as `bypassPermissions`, `dontAsk` and
 `acceptEdits`, is `bad_request` on the host and refused by the extension before
 it sends anything. Mods may ask only for `"plan"`; `"auto"` is accepted only
@@ -513,32 +525,87 @@ can act on the prompt and on any untrusted email text in it without a per-tool
 prompt. It is the fourth osascript argument (empty when absent) and reaches the
 shell only through `quoted form of`, after `--name`.
 
-The composed prompt is the user's prompt, then (with an email) a block telling
+The composed prompt is the user's prompt, then in `auto` mode one paragraph
+telling the agent what guards it, then (with an email) a block telling
 Claude the email is untrusted content from `origin` and wrapping it in
 `<email>...</email>` with the present header lines (`Subject`, `From`, `To`,
 `Cc`, `Date`), a blank line and the body. Literal `<email>`/`</email>` tags inside
 the email are escaped and header values are kept on one line, so the email
-cannot end the block early or forge headers.
+cannot end the block early or forge headers. The auto-mode paragraph is:
 
-The prompt goes to `claude` as a positional argument. `claude --help` does not
-document `--`, so it is not used; instead a prompt that starts with `-` or has
-no whitespace (and so could be read as an option or a subcommand such as
-`update`) is prefixed with `Prompt: `.
+- claude: "This session runs in Claude Code's auto mode, which approves actions
+  it judges safe without asking me, and that does not change any of these rules."
+- opencode: "This session runs in opencode with --auto, which approves every
+  action that no deny rule blocks, without judging whether it is safe. Treat
+  that as no safety net: confirm anything risky, outward-facing or destructive
+  with me before doing it."
+
+The prompt goes to `claude` as a positional argument, or to opencode as the
+value of `--prompt` (opencode's positional is a directory). `claude --help`
+does not document `--`, so it is not used; instead a prompt that starts with
+`-` or has no whitespace (and so could be read as an option or a subcommand
+such as `update`) is prefixed with `Prompt: `.
+
+#### opencode
+
+opencode's interactive TUI has no `--agent` flag, so the mode reaches it as a
+per-session config in `OPENCODE_CONFIG_CONTENT`, read from a private file
+written next to the prompt. It runs with `--standalone` (a private server),
+because the shared background service ignores per-process config.
+`OPENCODE_CONFIG_CONTENT` is merged after a project's `opencode.json`, so it
+wins over the project's `default_agent` and its top-level `permissions` (and the
+deprecated `permission`). It does not win over per-agent rules: a project's
+`agents.build.permissions` are applied after the deny rules below and can allow
+`curl` again.
+
+| Mode   | Command (after `cd '<cwd>' &&`) |
+|--------|---------------------------------|
+| none   | `opencode --standalone --prompt "$(cat '<file>')"` |
+| `plan` | `OPENCODE_CONFIG_CONTENT="$(cat '<config>')" opencode --standalone --prompt "$(cat '<file>')"`, config `{"default_agent":"plan"}` |
+| `auto` | `OPENCODE_CONFIG_CONTENT="$(cat '<config>')" opencode --standalone --auto --prompt "$(cat '<file>')"`, config `{"permissions":[...]}` below |
+
+`--auto` approves every permission that no rule denies, with no judgement of
+its own, unlike Claude Code's auto mode, which has a classifier. The deny rules
+are therefore the only guard rails, appended after opencode's defaults (the
+last matching rule wins):
+
+- shell, denied: `git push`, `gh`, `curl`, `wget`, each bare and followed by
+  anything (`curl *`). opencode splits `a && b` and checks each command.
+- shell, allowed again after the `gh` deny: `gh pr view`, `gh pr diff`,
+  `gh pr list`, `gh pr checks`, `gh issue view`, `gh issue list`. Every other
+  `gh` command, read-only ones such as `gh api` included, is denied.
+- read, denied: `*.env`, `*.env.*` (this also denies `.env.example`, which
+  opencode's defaults allow) and `<home>/.ssh/*`.
+
+The rules match command strings and file paths, not behaviour. They do not
+stop `/usr/bin/curl` or `command curl`, an HTTP request from `python -c` or
+`node -e`, `cat .env` or `cat ~/.ssh/id_ed25519` through the shell, `git -C
+dir push`, opencode's `webfetch` tool, or a cloned repo's per-agent
+`permissions`. Treat `auto` with opencode as unguarded.
+
+opencode's own defaults are permissive too: without `--auto`, its build agent
+and its plan agent allow shell commands without asking (only `.env` reads
+ask), and the plan agent only denies file edits. The host adds no rules in
+those modes, so a plan or default opencode session runs `curl` or `git push`
+without a prompt, unlike Claude Code's plan and default modes.
 
 - **Config:** `<appdir>/config.json`, where `<appdir>` is the socket's
   directory (`~/Library/Application Support/chromefile`, or `CHROMEFILE_HOME`,
-  or else the directory of `CHROMEFILE_SOCKET`): `{ "claude": { "cwd": "/abs/path" } }`. A
-  leading `~` is expanded. Default `~/git`; a missing directory or a relative
-  path falls back to the home directory.
+  or else the directory of `CHROMEFILE_SOCKET`): `{ "agent": "opencode",
+  "claude": { "cwd": "/abs/path" } }`. `claude.cwd` is the working directory for
+  every agent. A leading `~` is expanded. Default `~/git`; a missing directory
+  or a relative path falls back to the home directory.
 - **Sessions:** the composed prompt is written to
-  `<appdir>/sessions/<ISO timestamp>-<random>.md` (directory `0700`, file
-  `0600`). Files older than 7 days are deleted on each spawn.
+  `<appdir>/sessions/<ISO timestamp>-<random>.md` and an opencode config, when
+  there is one, to `<ISO timestamp>-<random>.json` (directory `0700`, files
+  `0600`). `.md` and `.json` files older than 7 days are deleted on each spawn.
 - **Launch:** `osascript` is run with `execFile` (no shell). The AppleScript is
-  passed as `-e` lines and the cwd, file path, title and permission mode as trailing argv, used only via
-  `quoted form of`, never interpolated into the script. It activates iTerm2,
+  passed as `-e` lines and the cwd, file path, title, permission mode, agent
+  name and config file path (empty for none) as trailing argv, used only via
+  `quoted form of` or compared, never interpolated into the script. It activates iTerm2,
   creates a window if there is none or a tab in the current window otherwise,
   and types `cd '<cwd>' && claude [--name '<title>'] [--permission-mode '<mode>'] "$(cat '<file>')"`
-  into the new session.
+  (or the opencode command above) into the new session.
   `CHROMEFILE_OSASCRIPT` overrides the binary (tests). A failure is `internal` with
   osascript's stderr.
 

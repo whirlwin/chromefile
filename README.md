@@ -162,13 +162,40 @@ The source of truth is `tabs.duplicate.action` in the [`Chromefile`](Chromefile)
 
 [`mods/outlook-claude.js`](mods/outlook-claude.js) is a mod for Outlook on the web (`https://outlook.cloud.microsoft/*`). It adds a Claude button to the header toolbar of every expanded email, between the emoji (Reactions) button and Reply.
 
-Clicking it opens a small **Ask Claude** dialog next to the button: a prompt box, an **Include this email** checkbox (on by default), **Cancel** and **Open in iTerm**. `Cmd+Enter` submits, `Esc` or a click outside closes it. The host then opens a new iTerm2 tab in the current window, running an interactive Claude Code session in `claude.cwd` (see below) with your prompt. When the email is included, its subject, sender, recipients, date and body text are passed along, explicitly marked as untrusted content.
+Clicking it opens a small **Ask Claude** dialog next to the button: a prompt box, an **Include this email** checkbox (on by default), **Cancel** and **Open in iTerm**. `Cmd+Enter` submits, `Esc` or a click outside closes it. The host then opens a new iTerm2 tab in the current window, running an interactive Claude Code session (or opencode, see [Choosing the agent](#choosing-the-agent-claude-code-or-opencode)) in `claude.cwd` (see below) with your prompt. When the email is included, its subject, sender, recipients, date and body text are passed along, explicitly marked as untrusted content.
 
 Setup: apply `chrome.yaml` with `scripts/chrome-apply.sh` (it registers the mod through the extension), and have **Allow User Scripts** on (`chromefile install` turns it on) and iTerm2 installed. Reload Outlook afterwards.
 
 Be aware of what this combines: your private email, content written by whoever sent it (which can carry prompt injection) and a Claude that can run shell commands. Two things keep that in check: the button only acts on your own trusted click or keypress (synthetic events from page scripts or email content are ignored, and email HTML is never injected), and the result is an interactive session you watch. By default, and in a session started with `permissionMode` `"plan"`, Claude Code's permission prompts stand in front of tool use. An allowlisted extension can instead ask for `permissionMode` `"auto"` (the Auto button in Tab2Agent does; mods may ask only for `"plan"`): Claude Code's classifier then approves the actions it judges safe without asking, so there is no prompt per tool use, and untrusted content such as email text reaches a session that can act on its own. Only `plan` and `auto` are accepted; anything else, `bypassPermissions` included, is refused. Read what the session proposes or does, especially for mail from people you don't know.
 
-`claude.spawn` takes `prompt`, optionally `email`, `title` and `permissionMode` (`"plan"`, or `"auto"` from an allowlisted extension only; omit it for Claude Code's default); see [docs/architecture.md](docs/architecture.md#user-script-messaging-contract) for the full contract.
+`claude.spawn` takes `prompt`, optionally `email`, `title` and `permissionMode` (`"plan"`, or `"auto"` from an allowlisted extension only; omit it for the agent's default); see [docs/architecture.md](docs/architecture.md#user-script-messaging-contract) for the full contract.
+
+#### Choosing the agent: Claude Code or opencode
+
+Spawned sessions open Claude Code unless `~/Library/Application Support/chromefile/config.json` says otherwise. Set the top-level `"agent"` key to pick another (`claude.cwd` stays where it is and applies to every agent):
+
+```json
+{ "agent": "opencode", "claude": { "cwd": "/Users/me/git" } }
+```
+
+`"claude"` is the default, and any other value makes every spawn fail with an error naming the value, rather than opening something you did not configure. The request on the wire is still `claude.spawn` with `permissionMode` `"plan"` or `"auto"`; the host maps them per agent:
+
+| Mode | Claude Code | opencode |
+|------|-------------|----------|
+| none | `claude "<prompt>"` | `opencode --standalone --prompt "<prompt>"` |
+| `plan` | `claude --permission-mode plan` | the plan agent, through `OPENCODE_CONFIG_CONTENT='{"default_agent":"plan"}'` |
+| `auto` | `claude --permission-mode auto` | `opencode --standalone --auto`, with deny rules in `OPENCODE_CONFIG_CONTENT` |
+
+The tab title is `claude --name` for Claude Code and the iTerm2 session name for opencode. opencode runs `--standalone` because its shared background service ignores per-session config, and that config is merged after the repo's own `opencode.json`, so the repo's top-level permissions cannot loosen it (its per-agent `agents.<name>.permissions` still can, see below).
+
+opencode is much less guarded than Claude Code in every mode. Its own defaults let the build and plan agents run any shell command without asking (only `.env` reads ask; the plan agent only refuses file edits), and the host adds no rules outside auto mode, so a plan or default opencode session can run `curl`, `git push` or `gh` on the strength of an untrusted email with no prompt at all. Claude Code's plan mode and default mode ask first.
+
+The two auto modes are not equally safe either. Claude Code's auto mode has a classifier that approves only the actions it judges safe. opencode's `--auto` approves every action that no rule denies, with no judgement at all, so the host adds these deny rules and they are the only guard rails:
+
+- shell: `git push`, `curl`, `wget` and `gh`, except the read-only `gh pr view`, `gh pr diff`, `gh pr list`, `gh pr checks`, `gh issue view` and `gh issue list`;
+- reading `.env`, `.env.*` (`.env.example` included) and anything under `~/.ssh`.
+
+They match command strings, so `/usr/bin/curl`, a request from `python -c`, `cat .env` in the shell and opencode's `webfetch` tool still get through, and an `opencode.json` in the repo that gives an agent its own `permissions` is applied after them and can allow those commands again. In auto mode the host also tells the agent which kind of auto it is running in, in one paragraph after your prompt. See [docs/architecture.md](docs/architecture.md#opencode) for the details.
 
 The mod finds Outlook's elements by their English accessibility labels, so it does nothing in a localized Outlook. To test it without an account, open [`mods/test/outlook-fixture.html`](mods/test/outlook-fixture.html), a copy of Outlook's DOM with a stubbed extension API (see the comment at its top).
 
@@ -214,7 +241,7 @@ shortcuts:
   Chromefile:                        # extension name, exactly as installed
     select-next-tab: Command+J       # command name: manifest-style keybinding
 claude:
-  cwd: ~/git                         # working directory of spawned Claude sessions
+  cwd: ~/git                         # working directory of spawned agent sessions
   personas:                          # optional: name: voice, for claude.draft
     plain: Plain and friendly. Short sentences, everyday words, no jargon.
 mods:
@@ -243,7 +270,7 @@ It is idempotent: each line reports `unchanged` or `changed` (old -> new), and o
 
 `--check` is the dry run for a cron job or a login hook: the same output, with an exit status that says whether Chrome matches the config. 0 means in sync (`unchanged` and `extra` lines only), 2 means something would change (a `would set` or `would remove` line), and 1 means an error, which wins over drift. Without a path, the two runs are combined the same way. It changes nothing, but it is not passive: settings and shortcuts still open their helper tabs in Chrome (so Chrome must be running, or the check exits 1), and mod assets are still downloaded.
 
-`claude.cwd` must be an existing directory (a leading `~` is expanded). It is written as an absolute path to `~/Library/Application Support/chromefile/config.json` (directory `0700`, file `0600`, other keys kept), where the host reads it when it spawns a Claude session.
+`claude.cwd` must be an existing directory (a leading `~` is expanded). It is written as an absolute path to `~/Library/Application Support/chromefile/config.json` (directory `0700`, file `0600`, other keys kept), where the host reads it when it spawns a session, whichever agent opens. The `agent` key is not in `chrome.yaml`; set it in `config.json` yourself (see [Choosing the agent](#choosing-the-agent-claude-code-or-opencode)).
 
 `claude.personas` maps persona names to voices for [draft replies](#drafting-replies-in-a-persona). A name matches `^[a-z][a-z0-9-]{0,31}$` and a voice is a non-empty string of at most 4,000 characters; a name or voice that breaks these rules is reported as an error. Each entry is written to `claude.personas.<name>` in the same `config.json`, keeping other keys and other personas. Personas the YAML does not list are left alone, so removing one from the YAML does not remove it from `config.json`. The voice text is never printed: the lines read `unchanged  claude.personas.<name>` or `changed    claude.personas.<name>`, and `would set  claude.personas.<name>` in a dry run.
 

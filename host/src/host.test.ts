@@ -300,12 +300,14 @@ describe("extension-initiated requests", () => {
     host.toHost({ id: "x-1", method: "claude.spawn", params: { prompt: "Summarize", email: { subject: "Hi", body: "b" }, origin: "https://outlook.office.com", title: "\u2699\ufe0f SR-1 - It's done" } });
     expect(await host.fromHost.next()).toEqual({ id: "x-1", result: {} });
     const argv = fake.argv();
-    const [cwd, file, title, permissionMode] = argv.slice(-4);
+    const [cwd, file, title, permissionMode, agent, configFile] = argv.slice(-6);
     expect(cwd).toBe(project);
     expect(title).toBe("\u2699\ufe0f SR-1 - It's done");
     expect(permissionMode).toBe(""); // none asked for: no --permission-mode
-    // Everything before the four trailing args is "-e <script line>" pairs.
-    const script = argv.slice(0, -4);
+    expect(agent).toBe("claude"); // no "agent" in config.json
+    expect(configFile).toBe("");
+    // Everything before the six trailing args is "-e <script line>" pairs.
+    const script = argv.slice(0, -6);
     expect(script.filter((_, i) => i % 2 === 0).every((flag) => flag === "-e")).toBe(true);
     expect(script.join("\n")).not.toContain(project);
     expect(script.join("\n")).not.toContain(appDir);
@@ -316,7 +318,7 @@ describe("extension-initiated requests", () => {
     for (const mode of ["plan", "auto"]) {
       host.toHost({ id: `x-${mode}`, method: "claude.spawn", params: { prompt: "Summarize", permissionMode: mode } });
       expect(await host.fromHost.next()).toEqual({ id: `x-${mode}`, result: {} });
-      expect(fake.argv().at(-1)).toBe(mode);
+      expect(fake.argv().at(-3)).toBe(mode);
     }
     for (const mode of ["bypassPermissions", "dontAsk", "acceptEdits", "", 1]) {
       host.toHost({ id: "x-bad", method: "claude.spawn", params: { prompt: "Summarize", permissionMode: mode } });
@@ -327,6 +329,47 @@ describe("extension-initiated requests", () => {
     expect(await host.fromHost.next()).toMatchObject({ id: "x-2", error: { code: "bad_request" } });
     host.toHost({ id: "x-3", method: "claude.spawn", params: { prompt: "   " } });
     expect(await host.fromHost.next()).toMatchObject({ id: "x-3", error: { code: "bad_request" } });
+
+    host.child.stdin.end();
+    expect(await host.exited).toBe(0);
+  });
+
+  it("opens opencode when config.json says so, with a per-session config", async () => {
+    const socketPath = newSocketPath();
+    const appDir = dirname(socketPath);
+    const home = mkdtempSync(join(tmpdir(), "chromefile-home-"));
+    mkdirSync(appDir, { recursive: true, mode: 0o700 });
+    writeFileSync(join(appDir, "config.json"), JSON.stringify({ agent: "opencode" }));
+    const fake = fakeOsascript(home);
+    const host = await startHost(socketPath, { CHROMEFILE_OSASCRIPT: fake.path, HOME: home });
+
+    host.toHost({ id: "x-o-none", method: "claude.spawn", params: { prompt: "Summarize", title: "T" } });
+    expect(await host.fromHost.next()).toEqual({ id: "x-o-none", result: {} });
+    expect(fake.argv().slice(-4)).toEqual(["T", "", "opencode", ""]);
+
+    host.toHost({ id: "x-o-plan", method: "claude.spawn", params: { prompt: "Summarize", permissionMode: "plan" } });
+    expect(await host.fromHost.next()).toEqual({ id: "x-o-plan", result: {} });
+    let [, , mode, agent, configFile] = fake.argv().slice(-5);
+    expect([mode, agent]).toEqual(["plan", "opencode"]);
+    expect(configFile!.startsWith(join(appDir, "sessions"))).toBe(true);
+    expect(statSync(configFile!).mode & 0o777).toBe(0o600);
+    expect(JSON.parse(readFileSync(configFile!, "utf8"))).toEqual({ default_agent: "plan" });
+
+    host.toHost({ id: "x-o-auto", method: "claude.spawn", params: { prompt: "Summarize", permissionMode: "auto" } });
+    expect(await host.fromHost.next()).toEqual({ id: "x-o-auto", result: {} });
+    let file: string | undefined;
+    [file, , mode, agent, configFile] = fake.argv().slice(-5);
+    expect(readFileSync(file!, "utf8")).toContain("Summarize\n\nThis session runs in opencode with --auto");
+    const { permissions } = JSON.parse(readFileSync(configFile!, "utf8"));
+    expect(permissions).toContainEqual({ action: "shell", resource: "curl *", effect: "deny" });
+    expect(permissions).toContainEqual({ action: "read", resource: `${home}/.ssh/*`, effect: "deny" });
+
+    writeFileSync(join(appDir, "config.json"), JSON.stringify({ agent: "codex" }));
+    host.toHost({ id: "x-o-bad", method: "claude.spawn", params: { prompt: "Summarize" } });
+    expect(await host.fromHost.next()).toMatchObject({
+      id: "x-o-bad",
+      error: { code: "internal", message: expect.stringContaining('"agent" in config.json is "codex"') },
+    });
 
     host.child.stdin.end();
     expect(await host.exited).toBe(0);
@@ -370,9 +413,9 @@ describe("extension-initiated requests", () => {
     expect(reply).toMatchObject({ id: "x-1", error: { code: "internal" } });
     expect(reply.error.message).toContain("boom from osascript");
     // No config and no ~/git under the fake home: falls back to home.
-    expect(fake.argv().at(-4)).toBe(home);
-    expect(fake.argv().at(-2)).toBe(""); // no title: Claude Code names the tab
-    expect(fake.argv().at(-1)).toBe(""); // no permission mode: Claude Code's default
+    expect(fake.argv().at(-6)).toBe(home);
+    expect(fake.argv().at(-4)).toBe(""); // no title: Claude Code names the tab
+    expect(fake.argv().at(-3)).toBe(""); // no permission mode: Claude Code's default
     host.child.stdin.end();
     expect(await host.exited).toBe(0);
   });

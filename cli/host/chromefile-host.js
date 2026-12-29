@@ -7656,6 +7656,28 @@ var SpawnError = class extends Error {
   }
   code;
 };
+function opencodeAutoRules(home) {
+  const shell = (effect, commands) => commands.flatMap((command) => [command, `${command} *`].map((resource) => ({ action: "shell", resource, effect })));
+  return [
+    ...shell("deny", ["git push", "gh", "curl", "wget"]),
+    ...shell("allow", ["gh pr view", "gh pr diff", "gh pr list", "gh pr checks", "gh issue view", "gh issue list"]),
+    ...["*.env", "*.env.*", `${home}/.ssh/*`].map((resource) => ({ action: "read", resource, effect: "deny" }))
+  ];
+}
+var AGENTS = {
+  claude: {
+    autoNotice: "This session runs in Claude Code's auto mode, which approves actions it judges safe without asking me, and that does not change any of these rules.",
+    config: () => void 0
+  },
+  opencode: {
+    autoNotice: "This session runs in opencode with --auto, which approves every action that no deny rule blocks, without judging whether it is safe. Treat that as no safety net: confirm anything risky, outward-facing or destructive with me before doing it.",
+    config: (mode, home) => {
+      if (mode === "plan") return { default_agent: "plan" };
+      if (mode === "auto") return { permissions: opencodeAutoRules(home) };
+      return void 0;
+    }
+  }
+};
 function parseSpawnParams(params) {
   if (!isObject(params)) throw new SpawnError("bad_request", "params must be an object");
   const { prompt, email: email3, origin, title, permissionMode } = params;
@@ -7702,8 +7724,11 @@ function neutralizeTags2(text2) {
 function headerValue2(text2) {
   return neutralizeTags2(text2.replace(/[\r\n]+/g, " ").trim());
 }
-function composePrompt({ prompt, email: email3, origin }) {
+function composePrompt({ prompt, email: email3, origin, permissionMode }, agent = "claude") {
   let text2 = prompt;
+  if (permissionMode === "auto") text2 += `
+
+${AGENTS[agent].autoNotice}`;
   if (email3) {
     const lines = HEADERS.filter(([key]) => email3[key]?.trim()).map(
       ([key, label]) => `${label}: ${headerValue2(email3[key])}`
@@ -7732,30 +7757,44 @@ function isDirectory(path) {
     return false;
   }
 }
-function resolveCwd(dir, home = homedir3()) {
-  let configured = "~/git";
+function readConfig(dir) {
   try {
     const config2 = JSON.parse(readFileSync2(join3(dir, "config.json"), "utf8"));
-    const cwd2 = isObject(config2) && isObject(config2.claude) ? config2.claude.cwd : void 0;
-    if (typeof cwd2 === "string" && cwd2 !== "") configured = cwd2;
+    return isObject(config2) ? config2 : void 0;
   } catch {
+    return void 0;
   }
+}
+function resolveAgent(dir) {
+  const agent = readConfig(dir)?.agent;
+  if (agent === void 0) return "claude";
+  if (typeof agent === "string" && Object.hasOwn(AGENTS, agent)) return agent;
+  throw new SpawnError(
+    "internal",
+    `"agent" in config.json is ${JSON.stringify(agent)}; it must be one of ${Object.keys(AGENTS).join(", ")}`
+  );
+}
+function resolveCwd(dir, home = homedir3()) {
+  let configured = "~/git";
+  const claude = readConfig(dir)?.claude;
+  const setting = isObject(claude) ? claude.cwd : void 0;
+  if (typeof setting === "string" && setting !== "") configured = setting;
   const cwd = expandHome(configured, home);
   return isAbsolute2(cwd) && isDirectory(cwd) ? cwd : home;
 }
-function writeSessionFile(dir, text2, now = /* @__PURE__ */ new Date()) {
+function writeSessionFile(dir, text2, now = /* @__PURE__ */ new Date(), ext = ".md") {
   const sessions = join3(dir, "sessions");
   mkdirSync3(sessions, { recursive: true, mode: 448 });
   chmodSync3(sessions, 448);
   pruneSessions(sessions, now.getTime());
   const stamp = now.toISOString().replace(/[:.]/g, "-");
-  const file2 = join3(sessions, `${stamp}-${randomBytes(4).toString("hex")}.md`);
+  const file2 = join3(sessions, `${stamp}-${randomBytes(4).toString("hex")}${ext}`);
   writeFileSync(file2, text2, { mode: 384, flag: "wx" });
   return file2;
 }
 function pruneSessions(sessions, now) {
   for (const name of readdirSync(sessions)) {
-    if (!name.endsWith(".md")) continue;
+    if (!name.endsWith(".md") && !name.endsWith(".json")) continue;
     const path = join3(sessions, name);
     try {
       if (now - statSync2(path).mtimeMs > SESSION_RETENTION_MS) unlinkSync(path);
@@ -7763,16 +7802,32 @@ function pruneSessions(sessions, now) {
     }
   }
 }
-var APPLESCRIPT = [
-  "on run argv",
+var COMMAND_SCRIPT = [
   "set targetDir to item 1 of argv",
   "set promptFile to item 2 of argv",
   "set tabTitle to item 3 of argv",
+  "set permMode to item 4 of argv",
+  "set agentName to item 5 of argv",
+  "set configFile to item 6 of argv",
+  'set promptArg to " \\"$(cat " & quoted form of promptFile & ")\\""',
+  'if agentName is "opencode" then',
+  'set envPrefix to ""',
+  'if configFile is not "" then set envPrefix to "OPENCODE_CONFIG_CONTENT=\\"$(cat " & quoted form of configFile & ")\\" "',
+  'set autoFlag to ""',
+  'if permMode is "auto" then set autoFlag to " --auto"',
+  'set agentCommand to envPrefix & "opencode --standalone" & autoFlag & " --prompt" & promptArg',
+  "else",
   'set nameFlag to ""',
   'if tabTitle is not "" then set nameFlag to " --name " & quoted form of tabTitle',
-  "set permMode to item 4 of argv",
   'set permFlag to ""',
   'if permMode is not "" then set permFlag to " --permission-mode " & quoted form of permMode',
+  'set agentCommand to "claude" & nameFlag & permFlag & promptArg',
+  "end if",
+  'set shellCommand to "cd " & quoted form of targetDir & " && " & agentCommand'
+];
+var APPLESCRIPT = [
+  "on run argv",
+  ...COMMAND_SCRIPT,
   'tell application "iTerm2"',
   "activate",
   "if (count of windows) is 0 then",
@@ -7780,34 +7835,42 @@ var APPLESCRIPT = [
   "else",
   "tell current window to create tab with default profile",
   "end if",
-  'tell current session of current window to write text ("cd " & quoted form of targetDir & " && claude" & nameFlag & permFlag & " \\"$(cat " & quoted form of promptFile & ")\\"")',
+  "tell current session of current window",
+  "write text shellCommand",
+  'if agentName is not "claude" and tabTitle is not "" then set name to tabTitle',
+  "end tell",
   "end tell",
   "end run"
 ];
 var OSASCRIPT_TIMEOUT_MS = 12e4;
-function runOsascript(cwd, file2, title, permissionMode, env = process.env) {
+function runOsascript({ cwd, file: file2, title, permissionMode, agent, configFile }, env = process.env) {
   const binary = env.CHROMEFILE_OSASCRIPT || "/usr/bin/osascript";
-  const args = [...APPLESCRIPT.flatMap((line) => ["-e", line]), cwd, file2, title, permissionMode];
+  const argv = [...APPLESCRIPT.flatMap((line) => ["-e", line]), cwd, file2, title, permissionMode, agent, configFile];
   return new Promise((resolve, reject) => {
-    execFile2(binary, args, { timeout: OSASCRIPT_TIMEOUT_MS }, (error62, _stdout, stderr) => {
+    execFile2(binary, argv, { timeout: OSASCRIPT_TIMEOUT_MS }, (error62, _stdout, stderr) => {
       if (!error62) return resolve();
       const detail = String(stderr).trim() || error62.message;
       reject(new SpawnError("internal", `osascript failed: ${detail}`));
     });
   });
 }
-async function spawnClaude(params, env = process.env) {
+async function spawnAgent(params, env = process.env) {
   const parsed = parseSpawnParams(params);
   const dir = appDir(env);
-  const cwd = resolveCwd(dir, env.HOME || homedir3());
+  const agent = resolveAgent(dir);
+  const home = env.HOME || homedir3();
+  const cwd = resolveCwd(dir, home);
+  const config2 = AGENTS[agent].config(parsed.permissionMode, home);
   let file2;
+  let configFile = "";
   try {
-    file2 = writeSessionFile(dir, composePrompt(parsed));
+    file2 = writeSessionFile(dir, composePrompt(parsed, agent));
+    if (config2) configFile = writeSessionFile(dir, JSON.stringify(config2), /* @__PURE__ */ new Date(), ".json");
   } catch (error62) {
     throw new SpawnError("internal", `Could not write the session file: ${error62.message}`);
   }
-  await runOsascript(cwd, file2, parsed.title ?? "", parsed.permissionMode ?? "", env);
-  return { file: file2, cwd };
+  await runOsascript({ cwd, file: file2, title: parsed.title ?? "", permissionMode: parsed.permissionMode ?? "", agent, configFile }, env);
+  return { agent, file: file2, cwd };
 }
 
 // src/host.ts
@@ -7906,8 +7969,8 @@ function runHost() {
     let response;
     if (method === "claude.spawn") {
       try {
-        const { file: file2, cwd } = await spawnClaude(params);
-        log(`spawned Claude in ${cwd} with prompt file ${file2}`);
+        const { agent, file: file2, cwd } = await spawnAgent(params);
+        log(`spawned ${agent} in ${cwd} with prompt file ${file2}`);
         response = { id, result: {} };
       } catch (error62) {
         const code = error62 instanceof SpawnError ? error62.code : "internal";

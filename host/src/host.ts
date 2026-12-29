@@ -7,7 +7,7 @@ import { encodeMessage, MessageDecoder, MessageTooLargeError, MAX_OUTGOING_BYTES
 import { errorResponse, isObject, type RequestId, type Response } from "./protocol";
 import { ensureSocketDir, socketPath } from "./socket-path";
 import { DraftError, draftReply } from "./draft";
-import { SpawnError, spawnClaude } from "./spawn";
+import { SpawnError, spawnAgent } from "./spawn";
 
 /** A socket line this long cannot become a valid native message anyway. */
 const MAX_LINE_BYTES = 2 * MAX_OUTGOING_BYTES;
@@ -136,8 +136,8 @@ export function runHost(): void {
     let response: Response;
     if (method === "claude.spawn") {
       try {
-        const { file, cwd } = await spawnClaude(params);
-        log(`spawned Claude in ${cwd} with prompt file ${file}`);
+        const { agent, file, cwd } = await spawnAgent(params);
+        log(`spawned ${agent} in ${cwd} with prompt file ${file}`);
         response = { id, result: {} };
       } catch (error) {
         const code = error instanceof SpawnError ? error.code : "internal";

@@ -1,6 +1,8 @@
 // `claude.spawn`: an extension-initiated request (from a mod) to open a new
-// interactive Claude Code session in a new iTerm2 tab. The host is the trusted
-// side, so it validates the params again and composes the prompt itself.
+// interactive coding-agent session in a new iTerm2 tab. The agent is Claude
+// Code unless config.json picks another (see AGENTS); the method keeps its
+// historic name on the wire. The host is the trusted side, so it validates the
+// params again and composes the prompt itself.
 import { execFile } from "node:child_process";
 import { chmodSync, mkdirSync, readdirSync, readFileSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
@@ -16,10 +18,11 @@ export const SESSION_RETENTION_MS = 7 * 24 * 60 * 60 * 1000;
 const MAX_PROMPT = 10_000;
 const MAX_FIELD = 2_000;
 const MAX_BODY = 200_000 + 100;
-// The session name doubles as the iTerm2 tab title (`claude --name`).
+// The iTerm2 tab title (`claude --name`, or the iTerm2 session name).
 export const MAX_TITLE = 200;
 // The only modes a caller may ask for. Anything else, including bypassPermissions
-// and the other Claude Code modes, is refused.
+// and the other Claude Code modes, is refused. Each agent maps them onto its
+// own flags and config in AGENTS.
 export const PERMISSION_MODES = ["plan", "auto"] as const;
 export type PermissionMode = (typeof PERMISSION_MODES)[number];
 
@@ -44,9 +47,9 @@ export interface SpawnParams {
   prompt: string;
   email: Email | null;
   origin: string;
-  /** iTerm2 tab title, already cleaned; absent lets Claude Code pick one. */
+  /** iTerm2 tab title, already cleaned; absent lets the agent pick one. */
   title?: string;
-  /** Claude Code permission mode for the session; absent means its default. */
+  /** Permission mode for the session; absent means the agent's default. */
   permissionMode?: PermissionMode;
 }
 
@@ -58,6 +61,53 @@ export class SpawnError extends Error {
     super(message);
   }
 }
+
+// opencode's --auto approves everything no rule denies, so these deny rules
+// are its only guard rails in auto mode. Rules are glob patterns over the
+// shell command (opencode splits `a && b` and checks each part) or the
+// absolute file path (`*` also matches "/"), and the last matching rule wins,
+// so the read-only gh allows come after the gh deny.
+function opencodeAutoRules(home: string): { action: string; resource: string; effect: "allow" | "deny" }[] {
+  const shell = (effect: "allow" | "deny", commands: string[]) =>
+    commands.flatMap((command) => [command, `${command} *`].map((resource) => ({ action: "shell", resource, effect })));
+  return [
+    ...shell("deny", ["git push", "gh", "curl", "wget"]),
+    ...shell("allow", ["gh pr view", "gh pr diff", "gh pr list", "gh pr checks", "gh issue view", "gh issue list"]),
+    ...["*.env", "*.env.*", `${home}/.ssh/*`].map((resource) => ({ action: "read", resource, effect: "deny" as const })),
+  ];
+}
+
+interface AgentSpec {
+  /** Appended to the prompt in auto mode, so the agent knows what guards it. */
+  autoNotice: string;
+  /** Per-session opencode config, or undefined for none. */
+  config(mode: PermissionMode | undefined, home: string): object | undefined;
+}
+
+export type AgentName = "claude" | "opencode";
+/**
+ * The agents a session can open, chosen by `"agent"` in config.json. The
+ * command line for each lives in COMMAND_SCRIPT, which branches on the name.
+ */
+export const AGENTS: Record<AgentName, AgentSpec> = {
+  claude: {
+    autoNotice:
+      "This session runs in Claude Code's auto mode, which approves actions it judges safe without asking me, " +
+      "and that does not change any of these rules.",
+    config: () => undefined,
+  },
+  opencode: {
+    autoNotice:
+      "This session runs in opencode with --auto, which approves every action that no deny rule blocks, " +
+      "without judging whether it is safe. Treat that as no safety net: confirm anything risky, " +
+      "outward-facing or destructive with me before doing it.",
+    config: (mode, home) => {
+      if (mode === "plan") return { default_agent: "plan" };
+      if (mode === "auto") return { permissions: opencodeAutoRules(home) };
+      return undefined;
+    },
+  },
+};
 
 export function parseSpawnParams(params: unknown): SpawnParams {
   if (!isObject(params)) throw new SpawnError("bad_request", "params must be an object");
@@ -118,14 +168,16 @@ function headerValue(text: string): string {
 }
 
 /**
- * The user's prompt first, then the email as clearly marked untrusted data.
- * The result is passed as claude's positional argument without `--` (the CLI
- * does not document it), so it must never look like an option or a
- * subcommand name: anything starting with "-" or without whitespace (say
- * "update") gets a prefix.
+ * The user's prompt first, then in auto mode the agent's notice about what
+ * guards it, then the email as clearly marked untrusted data. The result is
+ * passed as claude's positional argument without `--` (the CLI does not
+ * document it), or as the value of opencode's --prompt, so it must never look
+ * like an option or a subcommand name: anything starting with "-" or without
+ * whitespace (say "update") gets a prefix.
  */
-export function composePrompt({ prompt, email, origin }: SpawnParams): string {
+export function composePrompt({ prompt, email, origin, permissionMode }: SpawnParams, agent: AgentName = "claude"): string {
   let text = prompt;
+  if (permissionMode === "auto") text += `\n\n${AGENTS[agent].autoNotice}`;
   if (email) {
     const lines = HEADERS.filter(([key]) => email[key]?.trim()).map(
       ([key, label]) => `${label}: ${headerValue(email[key]!)}`,
@@ -154,38 +206,63 @@ function isDirectory(path: string): boolean {
   }
 }
 
+/** <appdir>/config.json, or undefined if there is none or it cannot be read. */
+function readConfig(dir: string): Record<string, unknown> | undefined {
+  try {
+    const config: unknown = JSON.parse(readFileSync(join(dir, "config.json"), "utf8"));
+    return isObject(config) ? config : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * The agent from <appdir>/config.json `{ "agent": "opencode" }`, default
+ * claude (also without a readable config). An unknown name refuses the spawn
+ * rather than quietly opening a different agent than the one configured.
+ */
+export function resolveAgent(dir: string): AgentName {
+  const agent = readConfig(dir)?.agent;
+  if (agent === undefined) return "claude";
+  if (typeof agent === "string" && Object.hasOwn(AGENTS, agent)) return agent as AgentName;
+  throw new SpawnError(
+    "internal",
+    `"agent" in config.json is ${JSON.stringify(agent)}; it must be one of ${Object.keys(AGENTS).join(", ")}`,
+  );
+}
+
 /**
  * cwd from <appdir>/config.json `{ "claude": { "cwd": "..." } }`, default
- * ~/git. Anything unusable (not absolute, missing) falls back to home.
+ * ~/git, for every agent. Anything unusable (not absolute, missing) falls
+ * back to home.
  */
 export function resolveCwd(dir: string, home: string = homedir()): string {
   let configured = "~/git";
-  try {
-    const config: unknown = JSON.parse(readFileSync(join(dir, "config.json"), "utf8"));
-    const cwd = isObject(config) && isObject(config.claude) ? config.claude.cwd : undefined;
-    if (typeof cwd === "string" && cwd !== "") configured = cwd;
-  } catch {
-    // No config (or unreadable): use the default.
-  }
+  const claude = readConfig(dir)?.claude;
+  const setting = isObject(claude) ? claude.cwd : undefined;
+  if (typeof setting === "string" && setting !== "") configured = setting;
   const cwd = expandHome(configured, home);
   return isAbsolute(cwd) && isDirectory(cwd) ? cwd : home;
 }
 
-/** Writes the prompt to a private file and prunes files past retention. */
-export function writeSessionFile(dir: string, text: string, now: Date = new Date()): string {
+/**
+ * Writes the prompt (or, with ext ".json", an agent config) to a private
+ * file and prunes files past retention.
+ */
+export function writeSessionFile(dir: string, text: string, now: Date = new Date(), ext: ".md" | ".json" = ".md"): string {
   const sessions = join(dir, "sessions");
   mkdirSync(sessions, { recursive: true, mode: 0o700 });
   chmodSync(sessions, 0o700);
   pruneSessions(sessions, now.getTime());
   const stamp = now.toISOString().replace(/[:.]/g, "-");
-  const file = join(sessions, `${stamp}-${randomBytes(4).toString("hex")}.md`);
+  const file = join(sessions, `${stamp}-${randomBytes(4).toString("hex")}${ext}`);
   writeFileSync(file, text, { mode: 0o600, flag: "wx" });
   return file;
 }
 
 function pruneSessions(sessions: string, now: number): void {
   for (const name of readdirSync(sessions)) {
-    if (!name.endsWith(".md")) continue;
+    if (!name.endsWith(".md") && !name.endsWith(".json")) continue;
     const path = join(sessions, name);
     try {
       if (now - statSync(path).mtimeMs > SESSION_RETENTION_MS) unlinkSync(path);
@@ -195,20 +272,47 @@ function pruneSessions(sessions: string, now: number): void {
   }
 }
 
-// cwd, file, title and permission mode arrive as argv and are only ever used
-// through `quoted form of`, so none of them is interpolated into script text.
-// An empty title leaves `--name` out and Claude Code picks the tab title
-// itself; an empty permission mode leaves `--permission-mode` out.
-export const APPLESCRIPT = [
-  "on run argv",
+// cwd, files, title, permission mode and agent arrive as argv and are only
+// ever compared or used through `quoted form of`, so none of them is
+// interpolated into script text. These lines leave the full shell command in
+// shellCommand:
+// - claude: `claude --name <title> --permission-mode <mode> "$(cat <file>)"`,
+//   each flag left out when empty (Claude Code then names the tab itself).
+// - opencode: `OPENCODE_CONFIG_CONTENT="$(cat <config>)" opencode --standalone
+//   --auto --prompt "$(cat <file>)"`, the config only with a config file and
+//   --auto only in auto mode. --standalone runs a private server, since the
+//   shared background service ignores per-process config, and
+//   OPENCODE_CONFIG_CONTENT is merged after a project's opencode.json, so the
+//   project's default_agent and top-level permissions cannot undo it (its
+//   per-agent permissions still come later and can).
+export const COMMAND_SCRIPT = [
   "set targetDir to item 1 of argv",
   "set promptFile to item 2 of argv",
   "set tabTitle to item 3 of argv",
+  "set permMode to item 4 of argv",
+  "set agentName to item 5 of argv",
+  "set configFile to item 6 of argv",
+  'set promptArg to " \\"$(cat " & quoted form of promptFile & ")\\""',
+  'if agentName is "opencode" then',
+  'set envPrefix to ""',
+  'if configFile is not "" then set envPrefix to "OPENCODE_CONFIG_CONTENT=\\"$(cat " & quoted form of configFile & ")\\" "',
+  'set autoFlag to ""',
+  'if permMode is "auto" then set autoFlag to " --auto"',
+  'set agentCommand to envPrefix & "opencode --standalone" & autoFlag & " --prompt" & promptArg',
+  "else",
   'set nameFlag to ""',
   'if tabTitle is not "" then set nameFlag to " --name " & quoted form of tabTitle',
-  "set permMode to item 4 of argv",
   'set permFlag to ""',
   'if permMode is not "" then set permFlag to " --permission-mode " & quoted form of permMode',
+  'set agentCommand to "claude" & nameFlag & permFlag & promptArg',
+  "end if",
+  'set shellCommand to "cd " & quoted form of targetDir & " && " & agentCommand',
+];
+
+// Agents other than claude get the tab title as the iTerm2 session name.
+export const APPLESCRIPT = [
+  "on run argv",
+  ...COMMAND_SCRIPT,
   'tell application "iTerm2"',
   "activate",
   "if (count of windows) is 0 then",
@@ -216,7 +320,10 @@ export const APPLESCRIPT = [
   "else",
   "tell current window to create tab with default profile",
   "end if",
-  'tell current session of current window to write text ("cd " & quoted form of targetDir & " && claude" & nameFlag & permFlag & " \\"$(cat " & quoted form of promptFile & ")\\"")',
+  "tell current session of current window",
+  "write text shellCommand",
+  'if agentName is not "claude" and tabTitle is not "" then set name to tabTitle',
+  "end tell",
   "end tell",
   "end run",
 ];
@@ -224,11 +331,24 @@ export const APPLESCRIPT = [
 // Long enough for the user to answer macOS's first-run Automation prompt.
 const OSASCRIPT_TIMEOUT_MS = 120_000;
 
-export function runOsascript(cwd: string, file: string, title: string, permissionMode: string, env: NodeJS.ProcessEnv = process.env): Promise<void> {
+export interface ScriptArgs {
+  cwd: string;
+  file: string;
+  title: string;
+  permissionMode: string;
+  agent: AgentName;
+  /** The agent's config file, or "" for none. */
+  configFile: string;
+}
+
+export function runOsascript(
+  { cwd, file, title, permissionMode, agent, configFile }: ScriptArgs,
+  env: NodeJS.ProcessEnv = process.env,
+): Promise<void> {
   const binary = env.CHROMEFILE_OSASCRIPT || "/usr/bin/osascript";
-  const args = [...APPLESCRIPT.flatMap((line) => ["-e", line]), cwd, file, title, permissionMode];
+  const argv = [...APPLESCRIPT.flatMap((line) => ["-e", line]), cwd, file, title, permissionMode, agent, configFile];
   return new Promise((resolve, reject) => {
-    execFile(binary, args, { timeout: OSASCRIPT_TIMEOUT_MS }, (error, _stdout, stderr) => {
+    execFile(binary, argv, { timeout: OSASCRIPT_TIMEOUT_MS }, (error, _stdout, stderr) => {
       if (!error) return resolve();
       const detail = String(stderr).trim() || error.message;
       reject(new SpawnError("internal", `osascript failed: ${detail}`));
@@ -236,16 +356,24 @@ export function runOsascript(cwd: string, file: string, title: string, permissio
   });
 }
 
-export async function spawnClaude(params: unknown, env: NodeJS.ProcessEnv = process.env): Promise<{ file: string; cwd: string }> {
+export async function spawnAgent(
+  params: unknown,
+  env: NodeJS.ProcessEnv = process.env,
+): Promise<{ agent: AgentName; file: string; cwd: string }> {
   const parsed = parseSpawnParams(params);
   const dir = appDir(env);
-  const cwd = resolveCwd(dir, env.HOME || homedir());
+  const agent = resolveAgent(dir);
+  const home = env.HOME || homedir();
+  const cwd = resolveCwd(dir, home);
+  const config = AGENTS[agent].config(parsed.permissionMode, home);
   let file: string;
+  let configFile = "";
   try {
-    file = writeSessionFile(dir, composePrompt(parsed));
+    file = writeSessionFile(dir, composePrompt(parsed, agent));
+    if (config) configFile = writeSessionFile(dir, JSON.stringify(config), new Date(), ".json");
   } catch (error) {
     throw new SpawnError("internal", `Could not write the session file: ${(error as Error).message}`);
   }
-  await runOsascript(cwd, file, parsed.title ?? "", parsed.permissionMode ?? "", env);
-  return { file, cwd };
+  await runOsascript({ cwd, file, title: parsed.title ?? "", permissionMode: parsed.permissionMode ?? "", agent, configFile }, env);
+  return { agent, file, cwd };
 }

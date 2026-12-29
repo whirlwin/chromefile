@@ -345,7 +345,12 @@ describe("extension-initiated requests", () => {
 
     host.toHost({ id: "x-o-none", method: "claude.spawn", params: { prompt: "Summarize", title: "T" } });
     expect(await host.fromHost.next()).toEqual({ id: "x-o-none", result: {} });
-    expect(fake.argv().slice(-4)).toEqual(["T", "", "opencode", ""]);
+    // Even without a mode, the deny rules go in a config file.
+    const [title, noMode, opencode, defaultConfig] = fake.argv().slice(-4);
+    expect([title, noMode, opencode]).toEqual(["T", "", "opencode"]);
+    const defaults = JSON.parse(readFileSync(defaultConfig!, "utf8"));
+    expect(Object.keys(defaults)).toEqual(["permissions"]);
+    expect(defaults.permissions).toContainEqual({ action: "shell", resource: "curl *", effect: "deny" });
 
     host.toHost({ id: "x-o-plan", method: "claude.spawn", params: { prompt: "Summarize", permissionMode: "plan" } });
     expect(await host.fromHost.next()).toEqual({ id: "x-o-plan", result: {} });
@@ -353,7 +358,7 @@ describe("extension-initiated requests", () => {
     expect([mode, agent]).toEqual(["plan", "opencode"]);
     expect(configFile!.startsWith(join(appDir, "sessions"))).toBe(true);
     expect(statSync(configFile!).mode & 0o777).toBe(0o600);
-    expect(JSON.parse(readFileSync(configFile!, "utf8"))).toEqual({ default_agent: "plan" });
+    expect(JSON.parse(readFileSync(configFile!, "utf8"))).toEqual({ default_agent: "plan", ...defaults });
 
     host.toHost({ id: "x-o-auto", method: "claude.spawn", params: { prompt: "Summarize", permissionMode: "auto" } });
     expect(await host.fromHost.next()).toEqual({ id: "x-o-auto", result: {} });

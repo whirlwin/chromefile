@@ -109,18 +109,21 @@ describe("AGENTS config", () => {
     for (const mode of [undefined, "plan", "auto"] as const) expect(AGENTS.claude.config(mode, home)).toBeUndefined();
   });
 
-  it("opencode: nothing by default, the plan agent in plan mode, deny rules in auto mode", () => {
-    expect(AGENTS.opencode.config(undefined, home)).toBeUndefined();
-    expect(AGENTS.opencode.config("plan", home)).toEqual({ default_agent: "plan" });
-    const { permissions } = AGENTS.opencode.config("auto", home) as { permissions: { action: string; resource: string; effect: string }[] };
-    const rules = permissions.map((r) => `${r.action}:${r.resource}=${r.effect}`);
-    for (const command of ["git push", "gh", "curl", "wget"]) {
+  it("opencode: the same rules in every mode, plus the plan agent in plan mode", () => {
+    const auto = AGENTS.opencode.config("auto", home) as { permissions: { action: string; resource: string; effect: string }[] };
+    expect(Object.keys(auto)).toEqual(["permissions"]);
+    expect(AGENTS.opencode.config(undefined, home)).toEqual(auto);
+    expect(AGENTS.opencode.config("plan", home)).toEqual({ default_agent: "plan", ...auto });
+    const rules = auto.permissions.map((r) => `${r.action}:${r.resource}=${r.effect}`);
+    expect(rules).toContain("webfetch:*=deny");
+    for (const command of ["git push", "git -C * push", "gh", "*/gh", "curl", "*/curl", "wget", "*/wget"]) {
       expect(rules).toContain(`shell:${command}=deny`);
       expect(rules).toContain(`shell:${command} *=deny`);
     }
     for (const resource of ["*.env", "*.env.*", "/Users/me/.ssh/*"]) expect(rules).toContain(`read:${resource}=deny`);
     // The last matching rule wins, so read-only gh allows must follow the gh deny.
     expect(rules.indexOf("shell:gh pr view *=allow")).toBeGreaterThan(rules.indexOf("shell:gh *=deny"));
+    expect(rules.indexOf("shell:gh pr view *=allow")).toBeGreaterThan(rules.indexOf("shell:*/gh *=deny"));
     expect(rules.indexOf("shell:gh issue view *=allow")).toBeGreaterThan(rules.indexOf("shell:gh *=deny"));
     expect(rules.filter((r) => r.endsWith("=allow")).every((r) => r.startsWith("shell:gh "))).toBe(true);
   });

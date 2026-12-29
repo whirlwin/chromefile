@@ -62,25 +62,27 @@ export class SpawnError extends Error {
   }
 }
 
-// opencode's --auto approves everything no rule denies, so these deny rules
-// are its only guard rails in auto mode. Rules are glob patterns over the
-// shell command (opencode splits `a && b` and checks each part) or the
-// absolute file path (`*` also matches "/"), and the last matching rule wins,
-// so the read-only gh allows come after the gh deny.
-function opencodeAutoRules(home: string): { action: string; resource: string; effect: "allow" | "deny" }[] {
+// opencode's built-in agents allow every tool without asking (and --auto
+// approves whatever is left), so these rules are written in every mode and
+// are its only guard rails. Rules are glob patterns over the shell command
+// (opencode splits `a && b` and checks each part) or the absolute file path,
+// `*` also matches "/" and spaces, and the last matching rule wins, so the
+// read-only gh allows come after the gh deny. "*/curl" catches /usr/bin/curl.
+function opencodeRules(home: string): { action: string; resource: string; effect: "allow" | "deny" }[] {
   const shell = (effect: "allow" | "deny", commands: string[]) =>
     commands.flatMap((command) => [command, `${command} *`].map((resource) => ({ action: "shell", resource, effect })));
   return [
-    ...shell("deny", ["git push", "gh", "curl", "wget"]),
+    ...shell("deny", ["git push", "git -C * push", "gh", "*/gh", "curl", "*/curl", "wget", "*/wget"]),
     ...shell("allow", ["gh pr view", "gh pr diff", "gh pr list", "gh pr checks", "gh issue view", "gh issue list"]),
     ...["*.env", "*.env.*", `${home}/.ssh/*`].map((resource) => ({ action: "read", resource, effect: "deny" as const })),
+    { action: "webfetch", resource: "*", effect: "deny" },
   ];
 }
 
 interface AgentSpec {
   /** Appended to the prompt in auto mode, so the agent knows what guards it. */
   autoNotice: string;
-  /** Per-session opencode config, or undefined for none. */
+  /** Per-session agent config, or undefined for none. */
   config(mode: PermissionMode | undefined, home: string): object | undefined;
 }
 
@@ -101,11 +103,7 @@ export const AGENTS: Record<AgentName, AgentSpec> = {
       "This session runs in opencode with --auto, which approves every action that no deny rule blocks, " +
       "without judging whether it is safe. Treat that as no safety net: confirm anything risky, " +
       "outward-facing or destructive with me before doing it.",
-    config: (mode, home) => {
-      if (mode === "plan") return { default_agent: "plan" };
-      if (mode === "auto") return { permissions: opencodeAutoRules(home) };
-      return undefined;
-    },
+    config: (mode, home) => ({ ...(mode === "plan" && { default_agent: "plan" }), permissions: opencodeRules(home) }),
   },
 };
 
@@ -279,8 +277,8 @@ function pruneSessions(sessions: string, now: number): void {
 // - claude: `claude --name <title> --permission-mode <mode> "$(cat <file>)"`,
 //   each flag left out when empty (Claude Code then names the tab itself).
 // - opencode: `OPENCODE_CONFIG_CONTENT="$(cat <config>)" opencode --standalone
-//   --auto --prompt "$(cat <file>)"`, the config only with a config file and
-//   --auto only in auto mode. --standalone runs a private server, since the
+//   --auto --prompt "$(cat <file>)"`, the config whenever there is a config
+//   file (always, today) and --auto only in auto mode. --standalone runs a private server, since the
 //   shared background service ignores per-process config, and
 //   OPENCODE_CONFIG_CONTENT is merged after a project's opencode.json, so the
 //   project's default_agent and top-level permissions cannot undo it (its

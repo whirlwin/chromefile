@@ -182,20 +182,19 @@ Spawned sessions open Claude Code unless `~/Library/Application Support/chromefi
 
 | Mode | Claude Code | opencode |
 |------|-------------|----------|
-| none | `claude "<prompt>"` | `opencode --standalone --prompt "<prompt>"` |
-| `plan` | `claude --permission-mode plan` | the plan agent, through `OPENCODE_CONFIG_CONTENT='{"default_agent":"plan"}'` |
-| `auto` | `claude --permission-mode auto` | `opencode --standalone --auto`, with deny rules in `OPENCODE_CONFIG_CONTENT` |
+| none | `claude "<prompt>"` | `opencode --standalone --prompt "<prompt>"`, with the deny rules below in `OPENCODE_CONFIG_CONTENT` |
+| `plan` | `claude --permission-mode plan` | the same, plus the plan agent (`"default_agent": "plan"` in that config) |
+| `auto` | `claude --permission-mode auto` | the same as none, plus `--auto` |
 
 The tab title is `claude --name` for Claude Code and the iTerm2 session name for opencode. opencode runs `--standalone` because its shared background service ignores per-session config, and that config is merged after the repo's own `opencode.json`, so the repo's top-level permissions cannot loosen it (its per-agent `agents.<name>.permissions` still can, see below).
 
-opencode is much less guarded than Claude Code in every mode. Its own defaults let the build and plan agents run any shell command without asking (only `.env` reads ask; the plan agent only refuses file edits), and the host adds no rules outside auto mode, so a plan or default opencode session can run `curl`, `git push` or `gh` on the strength of an untrusted email with no prompt at all. Claude Code's plan mode and default mode ask first.
+opencode is much less guarded than Claude Code in every mode. Its own defaults let the build and plan agents run any shell command without asking (only `.env` reads ask; the plan agent only refuses file edits), and `--auto` approves every action that no rule denies, with no judgement at all, where Claude Code's auto mode has a classifier that approves only the actions it judges safe. Claude Code's plan mode and default mode ask first. So the host writes these deny rules in all three opencode modes, and they are its only guard rails:
 
-The two auto modes are not equally safe either. Claude Code's auto mode has a classifier that approves only the actions it judges safe. opencode's `--auto` approves every action that no rule denies, with no judgement at all, so the host adds these deny rules and they are the only guard rails:
+- shell: `git push` (also `git -C <dir> push`), `curl`, `wget` and `gh`, also when called by a path such as `/usr/bin/curl`, except the read-only `gh pr view`, `gh pr diff`, `gh pr list`, `gh pr checks`, `gh issue view` and `gh issue list`;
+- reading `.env`, `.env.*` (`.env.example` included) and anything under `~/.ssh`;
+- opencode's `webfetch` tool, which the session then does not have at all.
 
-- shell: `git push`, `curl`, `wget` and `gh`, except the read-only `gh pr view`, `gh pr diff`, `gh pr list`, `gh pr checks`, `gh issue view` and `gh issue list`;
-- reading `.env`, `.env.*` (`.env.example` included) and anything under `~/.ssh`.
-
-They match command strings, so `/usr/bin/curl`, a request from `python -c`, `cat .env` in the shell and opencode's `webfetch` tool still get through, and an `opencode.json` in the repo that gives an agent its own `permissions` is applied after them and can allow those commands again. In auto mode the host also tells the agent which kind of auto it is running in, in one paragraph after your prompt. See [docs/architecture.md](docs/architecture.md#opencode) for the details.
+They match command strings, so a request from `python -c` or `node -e`, `command curl`, or `cat .env` and `cat ~/.ssh/...` in the shell still get through, and an `opencode.json` in the repo that gives an agent its own `permissions` is applied after them and can allow those commands again. In auto mode the host also tells the agent which kind of auto it is running in, in one paragraph after your prompt. See [docs/architecture.md](docs/architecture.md#opencode) for the details.
 
 The mod finds Outlook's elements by their English accessibility labels, so it does nothing in a localized Outlook. To test it without an account, open [`mods/test/outlook-fixture.html`](mods/test/outlook-fixture.html), a copy of Outlook's DOM with a stubbed extension API (see the comment at its top).
 

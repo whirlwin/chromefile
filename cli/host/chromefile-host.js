@@ -7656,12 +7656,13 @@ var SpawnError = class extends Error {
   }
   code;
 };
-function opencodeAutoRules(home) {
+function opencodeRules(home) {
   const shell = (effect, commands) => commands.flatMap((command) => [command, `${command} *`].map((resource) => ({ action: "shell", resource, effect })));
   return [
-    ...shell("deny", ["git push", "gh", "curl", "wget"]),
+    ...shell("deny", ["git push", "git -C * push", "gh", "*/gh", "curl", "*/curl", "wget", "*/wget"]),
     ...shell("allow", ["gh pr view", "gh pr diff", "gh pr list", "gh pr checks", "gh issue view", "gh issue list"]),
-    ...["*.env", "*.env.*", `${home}/.ssh/*`].map((resource) => ({ action: "read", resource, effect: "deny" }))
+    ...["*.env", "*.env.*", `${home}/.ssh/*`].map((resource) => ({ action: "read", resource, effect: "deny" })),
+    { action: "webfetch", resource: "*", effect: "deny" }
   ];
 }
 var AGENTS = {
@@ -7671,11 +7672,7 @@ var AGENTS = {
   },
   opencode: {
     autoNotice: "This session runs in opencode with --auto, which approves every action that no deny rule blocks, without judging whether it is safe. Treat that as no safety net: confirm anything risky, outward-facing or destructive with me before doing it.",
-    config: (mode, home) => {
-      if (mode === "plan") return { default_agent: "plan" };
-      if (mode === "auto") return { permissions: opencodeAutoRules(home) };
-      return void 0;
-    }
+    config: (mode, home) => ({ ...mode === "plan" && { default_agent: "plan" }, permissions: opencodeRules(home) })
   }
 };
 function parseSpawnParams(params) {

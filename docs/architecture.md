@@ -548,8 +548,8 @@ such as `update`) is prefixed with `Prompt: `.
 
 #### opencode
 
-opencode's interactive TUI has no `--agent` flag, so the mode reaches it as a
-per-session config in `OPENCODE_CONFIG_CONTENT`, read from a private file
+opencode's interactive TUI has no `--agent` flag, so the mode and the deny
+rules reach it as a per-session config in `OPENCODE_CONFIG_CONTENT`, read from a private file
 written next to the prompt. It runs with `--standalone` (a private server),
 because the shared background service ignores per-process config.
 `OPENCODE_CONFIG_CONTENT` is merged after a project's `opencode.json`, so it
@@ -560,34 +560,35 @@ deprecated `permission`). It does not win over per-agent rules: a project's
 
 | Mode   | Command (after `cd '<cwd>' &&`) |
 |--------|---------------------------------|
-| none   | `opencode --standalone --prompt "$(cat '<file>')"` |
-| `plan` | `OPENCODE_CONFIG_CONTENT="$(cat '<config>')" opencode --standalone --prompt "$(cat '<file>')"`, config `{"default_agent":"plan"}` |
-| `auto` | `OPENCODE_CONFIG_CONTENT="$(cat '<config>')" opencode --standalone --auto --prompt "$(cat '<file>')"`, config `{"permissions":[...]}` below |
+| none   | `OPENCODE_CONFIG_CONTENT="$(cat '<config>')" opencode --standalone --prompt "$(cat '<file>')"`, config `{"permissions":[...]}` below |
+| `plan` | the same, config `{"default_agent":"plan","permissions":[...]}` |
+| `auto` | `OPENCODE_CONFIG_CONTENT="$(cat '<config>')" opencode --standalone --auto --prompt "$(cat '<file>')"`, config `{"permissions":[...]}` |
 
-`--auto` approves every permission that no rule denies, with no judgement of
-its own, unlike Claude Code's auto mode, which has a classifier. The deny rules
-are therefore the only guard rails, appended after opencode's defaults (the
-last matching rule wins):
+opencode's own defaults are permissive: its build agent and its plan agent
+allow every tool without asking (only `.env` reads ask), and the plan agent
+only denies file edits. `--auto` then approves every permission that no rule
+denies, with no judgement of its own, unlike Claude Code's auto mode, which
+has a classifier. So the host writes the same rules in all three modes, and
+they are the only guard rails, appended after opencode's defaults (the last
+matching rule wins; `*` matches anything, `/` and spaces included):
 
-- shell, denied: `git push`, `gh`, `curl`, `wget`, each bare and followed by
-  anything (`curl *`). opencode splits `a && b` and checks each command.
+- shell, denied: `git push`, `git -C * push`, `gh`, `*/gh`, `curl`, `*/curl`,
+  `wget`, `*/wget`, each bare and followed by anything (`curl *`). The `*/`
+  forms catch a call by path such as `/usr/bin/curl`. opencode splits
+  `a && b` and checks each command.
 - shell, allowed again after the `gh` deny: `gh pr view`, `gh pr diff`,
   `gh pr list`, `gh pr checks`, `gh issue view`, `gh issue list`. Every other
   `gh` command, read-only ones such as `gh api` included, is denied.
 - read, denied: `*.env`, `*.env.*` (this also denies `.env.example`, which
   opencode's defaults allow) and `<home>/.ssh/*`.
+- webfetch, denied (`*`): opencode then leaves the tool out of the session.
 
 The rules match command strings and file paths, not behaviour. They do not
-stop `/usr/bin/curl` or `command curl`, an HTTP request from `python -c` or
-`node -e`, `cat .env` or `cat ~/.ssh/id_ed25519` through the shell, `git -C
-dir push`, opencode's `webfetch` tool, or a cloned repo's per-agent
-`permissions`. Treat `auto` with opencode as unguarded.
-
-opencode's own defaults are permissive too: without `--auto`, its build agent
-and its plan agent allow shell commands without asking (only `.env` reads
-ask), and the plan agent only denies file edits. The host adds no rules in
-those modes, so a plan or default opencode session runs `curl` or `git push`
-without a prompt, unlike Claude Code's plan and default modes.
+stop `command curl` or `env curl`, an HTTP request from `python -c` or
+`node -e`, `cat .env` or `cat ~/.ssh/id_ed25519` through the shell, or a
+cloned repo's per-agent `permissions`. The `*/` patterns can also deny an
+unrelated command whose text contains `/curl ` and the like. Treat opencode
+in any mode as guarded only by these rules.
 
 - **Config:** `<appdir>/config.json`, where `<appdir>` is the socket's
   directory (`~/Library/Application Support/chromefile`, or `CHROMEFILE_HOME`,
@@ -596,8 +597,8 @@ without a prompt, unlike Claude Code's plan and default modes.
   every agent. A leading `~` is expanded. Default `~/git`; a missing directory
   or a relative path falls back to the home directory.
 - **Sessions:** the composed prompt is written to
-  `<appdir>/sessions/<ISO timestamp>-<random>.md` and an opencode config, when
-  there is one, to `<ISO timestamp>-<random>.json` (directory `0700`, files
+  `<appdir>/sessions/<ISO timestamp>-<random>.md` and the opencode config (every
+  opencode spawn has one) to `<ISO timestamp>-<random>.json` (directory `0700`, files
   `0600`). `.md` and `.json` files older than 7 days are deleted on each spawn.
 - **Launch:** `osascript` is run with `execFile` (no shell). The AppleScript is
   passed as `-e` lines and the cwd, file path, title, permission mode, agent

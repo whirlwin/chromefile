@@ -7656,13 +7656,42 @@ var SpawnError = class extends Error {
   }
   code;
 };
-function opencodeRules(home) {
-  const shell = (effect, commands) => commands.flatMap((command) => [command, `${command} *`].map((resource) => ({ action: "shell", resource, effect })));
+function opencodeRules(mode, home) {
+  const rule = (action, effect) => (resource) => ({ action, resource, effect });
+  const shell = (effect, commands) => commands.flatMap((command) => [command, `${command} *`].map(rule("shell", effect)));
+  const tools = ["read", "glob", "grep", "shell", "question", "skill", "subagent", ...mode === "plan" ? [] : ["edit"]];
+  const secrets = [
+    "*.env",
+    "*.env.*",
+    ...[".ssh", ".aws", ".config/gh", ".config/opencode", ".local/share/opencode"].map((dir) => `${join3(home, dir)}/*`),
+    join3(home, ".netrc")
+  ];
   return [
-    ...shell("deny", ["git push", "git -C * push", "gh", "*/gh", "curl", "*/curl", "wget", "*/wget"]),
+    rule("*", "deny")("*"),
+    ...tools.map((action) => rule(action, "allow")("*")),
+    ...mode === "plan" ? [rule("edit", "allow")(`${join3(home, ".opencode", "plan")}/*`)] : [],
+    ...shell("deny", [
+      "git push",
+      "git * push",
+      "gh",
+      "*/gh",
+      "curl",
+      "*/curl",
+      "wget",
+      "*/wget",
+      "sh -c",
+      "bash -c",
+      "zsh -c",
+      "open",
+      "ssh",
+      "scp",
+      "rsync",
+      "nc",
+      "osascript",
+      "npm publish"
+    ]),
     ...shell("allow", ["gh pr view", "gh pr diff", "gh pr list", "gh pr checks", "gh issue view", "gh issue list"]),
-    ...["*.env", "*.env.*", `${home}/.ssh/*`].map((resource) => ({ action: "read", resource, effect: "deny" })),
-    { action: "webfetch", resource: "*", effect: "deny" }
+    ...["read", "glob"].flatMap((action) => secrets.map(rule(action, "deny")))
   ];
 }
 var AGENTS = {
@@ -7672,7 +7701,7 @@ var AGENTS = {
   },
   opencode: {
     autoNotice: "This session runs in opencode with --auto, which approves every action that no deny rule blocks, without judging whether it is safe. Treat that as no safety net: confirm anything risky, outward-facing or destructive with me before doing it.",
-    config: (mode, home) => ({ ...mode === "plan" && { default_agent: "plan" }, permissions: opencodeRules(home) })
+    config: (mode, home) => ({ ...mode === "plan" && { default_agent: "plan" }, permissions: opencodeRules(mode, home) })
   }
 };
 function parseSpawnParams(params) {
@@ -7754,16 +7783,22 @@ function isDirectory(path) {
     return false;
   }
 }
-function readConfig(dir) {
+function readConfig(dir, log2 = () => void 0) {
+  let config2;
   try {
-    const config2 = JSON.parse(readFileSync2(join3(dir, "config.json"), "utf8"));
-    return isObject(config2) ? config2 : void 0;
-  } catch {
+    config2 = JSON.parse(readFileSync2(join3(dir, "config.json"), "utf8"));
+  } catch (error62) {
+    if (error62.code !== "ENOENT") {
+      log2(`config.json is unreadable (${error62.message}); using defaults, so the agent is claude`);
+    }
     return void 0;
   }
+  if (isObject(config2)) return config2;
+  log2("config.json is not a JSON object; using defaults, so the agent is claude");
+  return void 0;
 }
-function resolveAgent(dir) {
-  const agent = readConfig(dir)?.agent;
+function resolveAgent(dir, log2) {
+  const agent = readConfig(dir, log2)?.agent;
   if (agent === void 0) return "claude";
   if (typeof agent === "string" && Object.hasOwn(AGENTS, agent)) return agent;
   throw new SpawnError(
@@ -7808,8 +7843,8 @@ var COMMAND_SCRIPT = [
   "set configFile to item 6 of argv",
   'set promptArg to " \\"$(cat " & quoted form of promptFile & ")\\""',
   'if agentName is "opencode" then',
-  'set envPrefix to ""',
-  'if configFile is not "" then set envPrefix to "OPENCODE_CONFIG_CONTENT=\\"$(cat " & quoted form of configFile & ")\\" "',
+  'if configFile is "" then error "opencode needs its permission config file"',
+  'set envPrefix to "OPENCODE_CONFIG_CONTENT=\\"$(cat " & quoted form of configFile & ")\\" "',
   'set autoFlag to ""',
   'if permMode is "auto" then set autoFlag to " --auto"',
   'set agentCommand to envPrefix & "opencode --standalone" & autoFlag & " --prompt" & promptArg',
@@ -7851,10 +7886,10 @@ function runOsascript({ cwd, file: file2, title, permissionMode, agent, configFi
     });
   });
 }
-async function spawnAgent(params, env = process.env) {
+async function spawnAgent(params, env = process.env, log2) {
   const parsed = parseSpawnParams(params);
   const dir = appDir(env);
-  const agent = resolveAgent(dir);
+  const agent = resolveAgent(dir, log2);
   const home = env.HOME || homedir3();
   const cwd = resolveCwd(dir, home);
   const config2 = AGENTS[agent].config(parsed.permissionMode, home);
@@ -7966,7 +8001,7 @@ function runHost() {
     let response;
     if (method === "claude.spawn") {
       try {
-        const { agent, file: file2, cwd } = await spawnAgent(params);
+        const { agent, file: file2, cwd } = await spawnAgent(params, process.env, log);
         log(`spawned ${agent} in ${cwd} with prompt file ${file2}`);
         response = { id, result: {} };
       } catch (error62) {

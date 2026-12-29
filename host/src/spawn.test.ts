@@ -92,6 +92,20 @@ describe("resolveAgent", () => {
     expect(resolveAgent(app({ agent: "opencode" }))).toBe("opencode");
   });
 
+  it("logs an unparseable config.json and falls back to claude", () => {
+    const logs: string[] = [];
+    const dir = app();
+    expect(resolveAgent(dir, (m) => logs.push(m))).toBe("claude");
+    expect(logs).toEqual([]); // no config.json at all is normal
+    writeFileSync(join(dir, "config.json"), "{ not json");
+    expect(resolveAgent(dir, (m) => logs.push(m))).toBe("claude");
+    writeFileSync(join(dir, "config.json"), "[]");
+    expect(resolveAgent(dir, (m) => logs.push(m))).toBe("claude");
+    expect(logs).toHaveLength(2);
+    expect(logs[0]).toMatch(/^config.json is unreadable \(.*\); using defaults, so the agent is claude$/);
+    expect(logs[1]).toBe("config.json is not a JSON object; using defaults, so the agent is claude");
+  });
+
   it("refuses an unknown agent, naming it and the allowed ones", () => {
     for (const agent of ["codex", "Claude", "", "toString", "__proto__", 1, null, ["claude"]]) {
       expect(() => resolveAgent(app({ agent }))).toThrow(
@@ -109,23 +123,47 @@ describe("AGENTS config", () => {
     for (const mode of [undefined, "plan", "auto"] as const) expect(AGENTS.claude.config(mode, home)).toBeUndefined();
   });
 
-  it("opencode: the same rules in every mode, plus the plan agent in plan mode", () => {
-    const auto = AGENTS.opencode.config("auto", home) as { permissions: { action: string; resource: string; effect: string }[] };
+  type Config = { default_agent?: string; permissions: { action: string; resource: string; effect: string }[] };
+  const rulesOf = (config: object | undefined) => (config as Config).permissions.map((r) => `${r.action}:${r.resource}=${r.effect}`);
+
+  it("opencode: deny everything first, then allow back only built-in tools", () => {
+    const auto = AGENTS.opencode.config("auto", home) as Config;
     expect(Object.keys(auto)).toEqual(["permissions"]);
     expect(AGENTS.opencode.config(undefined, home)).toEqual(auto);
-    expect(AGENTS.opencode.config("plan", home)).toEqual({ default_agent: "plan", ...auto });
-    const rules = auto.permissions.map((r) => `${r.action}:${r.resource}=${r.effect}`);
-    expect(rules).toContain("webfetch:*=deny");
-    for (const command of ["git push", "git -C * push", "gh", "*/gh", "curl", "*/curl", "wget", "*/wget"]) {
+    const rules = rulesOf(auto);
+    expect(rules[0]).toBe("*:*=deny");
+    const allowed = rules.filter((r) => r.endsWith(":*=allow"));
+    expect(allowed).toEqual(["read", "glob", "grep", "shell", "question", "skill", "subagent", "edit"].map((a) => `${a}:*=allow`));
+    // Nothing else comes back: no webfetch, no websearch, no MCP tools.
+    expect(rules.filter((r) => r.endsWith("=allow") && !allowed.includes(r)).every((r) => r.startsWith("shell:gh "))).toBe(true);
+  });
+
+  it("opencode plan mode: the plan agent, and no edit allow beyond its plan files", () => {
+    const plan = AGENTS.opencode.config("plan", home) as Config;
+    expect(plan.default_agent).toBe("plan");
+    const rules = rulesOf(plan);
+    expect(rules.filter((r) => r.startsWith("edit:"))).toEqual(["edit:/Users/me/.opencode/plan/*=allow"]);
+    expect(rules.filter((r) => !r.startsWith("edit:"))).toEqual(rulesOf(AGENTS.opencode.config("auto", home)).filter((r) => !r.startsWith("edit:")));
+  });
+
+  it("opencode: shell, read and glob denies", () => {
+    const rules = rulesOf(AGENTS.opencode.config("auto", home));
+    const commands = ["git push", "git * push", "gh", "*/gh", "curl", "*/curl", "wget", "*/wget", "sh -c", "bash -c", "zsh -c"];
+    for (const command of [...commands, "open", "ssh", "scp", "rsync", "nc", "osascript", "npm publish"]) {
       expect(rules).toContain(`shell:${command}=deny`);
       expect(rules).toContain(`shell:${command} *=deny`);
     }
-    for (const resource of ["*.env", "*.env.*", "/Users/me/.ssh/*"]) expect(rules).toContain(`read:${resource}=deny`);
+    const secrets = ["*.env", "*.env.*", "/Users/me/.ssh/*", "/Users/me/.aws/*", "/Users/me/.config/gh/*", "/Users/me/.netrc"];
+    for (const resource of [...secrets, "/Users/me/.config/opencode/*", "/Users/me/.local/share/opencode/*"]) {
+      expect(rules).toContain(`read:${resource}=deny`);
+      expect(rules).toContain(`glob:${resource}=deny`);
+    }
+    // A trailing slash on HOME does not double up.
+    expect(rulesOf(AGENTS.opencode.config("auto", "/Users/me/"))).toEqual(rules);
     // The last matching rule wins, so read-only gh allows must follow the gh deny.
     expect(rules.indexOf("shell:gh pr view *=allow")).toBeGreaterThan(rules.indexOf("shell:gh *=deny"));
     expect(rules.indexOf("shell:gh pr view *=allow")).toBeGreaterThan(rules.indexOf("shell:*/gh *=deny"));
     expect(rules.indexOf("shell:gh issue view *=allow")).toBeGreaterThan(rules.indexOf("shell:gh *=deny"));
-    expect(rules.filter((r) => r.endsWith("=allow")).every((r) => r.startsWith("shell:gh "))).toBe(true);
   });
 });
 
@@ -234,7 +272,9 @@ describe("APPLESCRIPT", () => {
     expect(render("claude", "", "")).toBe(`cd '/my proj' && claude ${prompt}`);
     expect(render("claude", "plan", "It's")).toBe(`cd '/my proj' && claude --name 'It'\\''s' --permission-mode 'plan' ${prompt}`);
     expect(render("claude", "auto", "T")).toBe(`cd '/my proj' && claude --name 'T' --permission-mode 'auto' ${prompt}`);
-    expect(render("opencode", "", "T")).toBe(`cd '/my proj' && opencode --standalone --prompt ${prompt}`);
+    // opencode never starts without its permission config.
+    expect(() => render("opencode", "", "T")).toThrow(/opencode needs its permission config file/);
+    expect(() => render("opencode", "auto", "T")).toThrow(/opencode needs its permission config file/);
     const env = `OPENCODE_CONFIG_CONTENT="$(cat '/app/s/c.json')"`;
     expect(render("opencode", "plan", "T", "/app/s/c.json")).toBe(`cd '/my proj' && ${env} opencode --standalone --prompt ${prompt}`);
     expect(render("opencode", "auto", "T", "/app/s/c.json")).toBe(`cd '/my proj' && ${env} opencode --standalone --auto --prompt ${prompt}`);

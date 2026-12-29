@@ -62,20 +62,63 @@ export class SpawnError extends Error {
   }
 }
 
-// opencode's built-in agents allow every tool without asking (and --auto
-// approves whatever is left), so these rules are written in every mode and
-// are its only guard rails. Rules are glob patterns over the shell command
-// (opencode splits `a && b` and checks each part) or the absolute file path,
-// `*` also matches "/" and spaces, and the last matching rule wins, so the
-// read-only gh allows come after the gh deny. "*/curl" catches /usr/bin/curl.
-function opencodeRules(home: string): { action: string; resource: string; effect: "allow" | "deny" }[] {
-  const shell = (effect: "allow" | "deny", commands: string[]) =>
-    commands.flatMap((command) => [command, `${command} *`].map((resource) => ({ action: "shell", resource, effect })));
+type Rule = { action: string; resource: string; effect: "allow" | "deny" };
+
+/**
+ * opencode's built-in agents allow every tool without asking (and --auto
+ * approves whatever is left), so these rules are written in every mode and are
+ * its only guard rails. They are appended after each agent's own rules, and
+ * the last matching rule wins. Hence deny first: everything, which also takes
+ * away webfetch, websearch and every MCP server's tools (the user's global
+ * opencode config may enable servers that can post or browse), then allow back
+ * only the built-in tools a coding session needs. Plan mode gets no edit
+ * allow, so the plan agent's own edit deny stands, except for its plan files.
+ *
+ * Resources are globs where `*` matches anything, "/" and spaces included:
+ * the shell command (opencode splits `a && b` and checks each part), the
+ * absolute path for read, and the pattern for glob. grep's resource is its
+ * regex, not a path, so a path rule cannot stop a grep over the project from
+ * showing a .env file; outside the working directory, external_directory
+ * (denied by the first rule) blocks it. The shell denies stop accidents, not
+ * a determined prompt injection: `python -c` and the like get past them.
+ */
+function opencodeRules(mode: PermissionMode | undefined, home: string): Rule[] {
+  const rule = (action: string, effect: Rule["effect"]) => (resource: string): Rule => ({ action, resource, effect });
+  const shell = (effect: Rule["effect"], commands: string[]) =>
+    commands.flatMap((command) => [command, `${command} *`].map(rule("shell", effect)));
+  const tools = ["read", "glob", "grep", "shell", "question", "skill", "subagent", ...(mode === "plan" ? [] : ["edit"])];
+  const secrets = [
+    "*.env",
+    "*.env.*",
+    ...[".ssh", ".aws", ".config/gh", ".config/opencode", ".local/share/opencode"].map((dir) => `${join(home, dir)}/*`),
+    join(home, ".netrc"),
+  ];
   return [
-    ...shell("deny", ["git push", "git -C * push", "gh", "*/gh", "curl", "*/curl", "wget", "*/wget"]),
+    rule("*", "deny")("*"),
+    ...tools.map((action) => rule(action, "allow")("*")),
+    ...(mode === "plan" ? [rule("edit", "allow")(`${join(home, ".opencode", "plan")}/*`)] : []),
+    ...shell("deny", [
+      "git push",
+      "git * push",
+      "gh",
+      "*/gh",
+      "curl",
+      "*/curl",
+      "wget",
+      "*/wget",
+      "sh -c",
+      "bash -c",
+      "zsh -c",
+      "open",
+      "ssh",
+      "scp",
+      "rsync",
+      "nc",
+      "osascript",
+      "npm publish",
+    ]),
     ...shell("allow", ["gh pr view", "gh pr diff", "gh pr list", "gh pr checks", "gh issue view", "gh issue list"]),
-    ...["*.env", "*.env.*", `${home}/.ssh/*`].map((resource) => ({ action: "read", resource, effect: "deny" as const })),
-    { action: "webfetch", resource: "*", effect: "deny" },
+    ...["read", "glob"].flatMap((action) => secrets.map(rule(action, "deny"))),
   ];
 }
 
@@ -103,7 +146,7 @@ export const AGENTS: Record<AgentName, AgentSpec> = {
       "This session runs in opencode with --auto, which approves every action that no deny rule blocks, " +
       "without judging whether it is safe. Treat that as no safety net: confirm anything risky, " +
       "outward-facing or destructive with me before doing it.",
-    config: (mode, home) => ({ ...(mode === "plan" && { default_agent: "plan" }), permissions: opencodeRules(home) }),
+    config: (mode, home) => ({ ...(mode === "plan" && { default_agent: "plan" }), permissions: opencodeRules(mode, home) }),
   },
 };
 
@@ -204,14 +247,24 @@ function isDirectory(path: string): boolean {
   }
 }
 
-/** <appdir>/config.json, or undefined if there is none or it cannot be read. */
-function readConfig(dir: string): Record<string, unknown> | undefined {
+/**
+ * <appdir>/config.json, or undefined if there is none or it cannot be read.
+ * A file that exists but is not a JSON object is reported through `log`,
+ * since every setting in it then silently falls back to its default.
+ */
+function readConfig(dir: string, log: (message: string) => void = () => undefined): Record<string, unknown> | undefined {
+  let config: unknown;
   try {
-    const config: unknown = JSON.parse(readFileSync(join(dir, "config.json"), "utf8"));
-    return isObject(config) ? config : undefined;
-  } catch {
+    config = JSON.parse(readFileSync(join(dir, "config.json"), "utf8"));
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
+      log(`config.json is unreadable (${(error as Error).message}); using defaults, so the agent is claude`);
+    }
     return undefined;
   }
+  if (isObject(config)) return config;
+  log("config.json is not a JSON object; using defaults, so the agent is claude");
+  return undefined;
 }
 
 /**
@@ -219,8 +272,8 @@ function readConfig(dir: string): Record<string, unknown> | undefined {
  * claude (also without a readable config). An unknown name refuses the spawn
  * rather than quietly opening a different agent than the one configured.
  */
-export function resolveAgent(dir: string): AgentName {
-  const agent = readConfig(dir)?.agent;
+export function resolveAgent(dir: string, log?: (message: string) => void): AgentName {
+  const agent = readConfig(dir, log)?.agent;
   if (agent === undefined) return "claude";
   if (typeof agent === "string" && Object.hasOwn(AGENTS, agent)) return agent as AgentName;
   throw new SpawnError(
@@ -277,8 +330,8 @@ function pruneSessions(sessions: string, now: number): void {
 // - claude: `claude --name <title> --permission-mode <mode> "$(cat <file>)"`,
 //   each flag left out when empty (Claude Code then names the tab itself).
 // - opencode: `OPENCODE_CONFIG_CONTENT="$(cat <config>)" opencode --standalone
-//   --auto --prompt "$(cat <file>)"`, the config whenever there is a config
-//   file (always, today) and --auto only in auto mode. --standalone runs a private server, since the
+//   --auto --prompt "$(cat <file>)"`, --auto only in auto mode. Without a
+//   config file (which holds its deny rules) the script refuses to start it. --standalone runs a private server, since the
 //   shared background service ignores per-process config, and
 //   OPENCODE_CONFIG_CONTENT is merged after a project's opencode.json, so the
 //   project's default_agent and top-level permissions cannot undo it (its
@@ -292,8 +345,8 @@ export const COMMAND_SCRIPT = [
   "set configFile to item 6 of argv",
   'set promptArg to " \\"$(cat " & quoted form of promptFile & ")\\""',
   'if agentName is "opencode" then',
-  'set envPrefix to ""',
-  'if configFile is not "" then set envPrefix to "OPENCODE_CONFIG_CONTENT=\\"$(cat " & quoted form of configFile & ")\\" "',
+  'if configFile is "" then error "opencode needs its permission config file"',
+  'set envPrefix to "OPENCODE_CONFIG_CONTENT=\\"$(cat " & quoted form of configFile & ")\\" "',
   'set autoFlag to ""',
   'if permMode is "auto" then set autoFlag to " --auto"',
   'set agentCommand to envPrefix & "opencode --standalone" & autoFlag & " --prompt" & promptArg',
@@ -357,10 +410,11 @@ export function runOsascript(
 export async function spawnAgent(
   params: unknown,
   env: NodeJS.ProcessEnv = process.env,
+  log?: (message: string) => void,
 ): Promise<{ agent: AgentName; file: string; cwd: string }> {
   const parsed = parseSpawnParams(params);
   const dir = appDir(env);
-  const agent = resolveAgent(dir);
+  const agent = resolveAgent(dir, log);
   const home = env.HOME || homedir();
   const cwd = resolveCwd(dir, home);
   const config = AGENTS[agent].config(parsed.permissionMode, home);

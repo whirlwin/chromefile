@@ -358,7 +358,10 @@ describe("extension-initiated requests", () => {
     expect([mode, agent]).toEqual(["plan", "opencode"]);
     expect(configFile!.startsWith(join(appDir, "sessions"))).toBe(true);
     expect(statSync(configFile!).mode & 0o777).toBe(0o600);
-    expect(JSON.parse(readFileSync(configFile!, "utf8"))).toEqual({ default_agent: "plan", ...defaults });
+    const plan = JSON.parse(readFileSync(configFile!, "utf8"));
+    expect(plan.default_agent).toBe("plan");
+    expect(plan.permissions).toContainEqual({ action: "edit", resource: `${home}/.opencode/plan/*`, effect: "allow" });
+    expect(plan.permissions).not.toContainEqual({ action: "edit", resource: "*", effect: "allow" });
 
     host.toHost({ id: "x-o-auto", method: "claude.spawn", params: { prompt: "Summarize", permissionMode: "auto" } });
     expect(await host.fromHost.next()).toEqual({ id: "x-o-auto", result: {} });
@@ -375,6 +378,13 @@ describe("extension-initiated requests", () => {
       id: "x-o-bad",
       error: { code: "internal", message: expect.stringContaining('"agent" in config.json is "codex"') },
     });
+
+    // An unparseable config.json falls back to claude, and the host log says so.
+    writeFileSync(join(appDir, "config.json"), "{ not json");
+    host.toHost({ id: "x-o-broken", method: "claude.spawn", params: { prompt: "Summarize" } });
+    expect(await host.fromHost.next()).toEqual({ id: "x-o-broken", result: {} });
+    expect(fake.argv().at(-2)).toBe("claude");
+    expect(host.stderr()).toMatch(/config.json is unreadable \(.*\); using defaults, so the agent is claude/);
 
     host.child.stdin.end();
     expect(await host.exited).toBe(0);

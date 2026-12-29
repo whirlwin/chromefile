@@ -136,7 +136,7 @@ export function runHost(): void {
     let response: Response;
     if (method === "claude.spawn") {
       try {
-        const { agent, file, cwd } = await spawnAgent(params);
+        const { agent, file, cwd } = await spawnAgent(params, process.env, log);
         log(`spawned ${agent} in ${cwd} with prompt file ${file}`);
         response = { id, result: {} };
       } catch (error) {
